@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 
 import pandas as pd
 import torch
@@ -22,9 +23,11 @@ from aiter.fused_moe import (
     _flydsl_route_output_nbytes,
     _is_flydsl_stage2,
     _stage2_runtime_uses_route_reduce,
+    ck_moe_stage1,
     cktile_moe_stage1,
     cktile_moe_stage2,
     fused_moe,
+    fused_moe_2stages,
     fused_topk,
     get_2stage_cfgs,
     get_padded_M,
@@ -46,6 +49,7 @@ from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
 )
+from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
 from aiter.ops.moe_limits import normalize_swiglu_limit
 from aiter.ops.opus.moe_stage2_a8w4 import _route_workspace_token_capacity
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant, per_1x32_i4_quant
@@ -442,7 +446,14 @@ def test_fmoe(
         and (qType, AQDType, WQDType) == _PER1X32_BF16_FP4
         and GateMode(gateMode) == GateMode.SEPARATED
         and _runtime_swiglu_mxfp4_q_dtype_a(
-            token, actType, gateMode, qType, AQDType, WQDType
+            token,
+            actType,
+            gateMode,
+            qType,
+            AQDType,
+            WQDType,
+            expert=E,
+            inter_dim=inter_dim,
         )
         == dtypes.bf16
     ):
@@ -486,7 +497,14 @@ def test_fmoe(
         and WQDType == dtypes.fp4x2
     ):
         runtime_aq_dtype = _runtime_swiglu_mxfp4_q_dtype_a(
-            token, actType, gateMode, qType, AQDType, WQDType
+            token,
+            actType,
+            gateMode,
+            qType,
+            AQDType,
+            WQDType,
+            expert=E,
+            inter_dim=inter_dim,
         )
         if runtime_aq_dtype == dtypes.fp4x2:
             metadata = get_2stage_cfgs(
@@ -508,9 +526,11 @@ def test_fmoe(
                 or getattr(w2_qt_aiter, "is_shuffled", False),
                 gateMode,
             )
-            if metadata.fuse_quant == "fp4":
+            kn1 = str(getattr(metadata.stage1, "keywords", {}).get("kernelName1", ""))
+            if metadata.fuse_quant == "fp4" and "_bf16q" not in kn1:
                 # Fused Swiglu MXFP4 quantizes the f32 activation directly.
                 # Keep the torch reference at f32 until the quantization step.
+                # A _bf16q GEMM1 rounds to bf16 first, like the bf16 reference.
                 stage1_ref_dtype = dtypes.fp32
 
     # --ref-dtype fp32: keep the reference intermediate in fp32 so the a2 mxfp4
@@ -1075,6 +1095,20 @@ def _iter_csv_cases():
             )
         ):
             continue
+        # gfx942 a8w4 rows need their own weight relayout and the separated gate/up
+        # layout, which this sweep does not prepare (it gives a8w4 the interleaved
+        # GUGU weights), and they run on MI325X only. test_flydsl_moe_a8w4_gfx942.py
+        # covers them.
+        if is_a8w4_gfx942_kernel(kernel_name1):
+            aiter.logger.info(
+                "skip row token=%s dim=(%s,%s): %s is covered by "
+                "test_flydsl_moe_a8w4_gfx942.py",
+                row.get("token"),
+                row.get("model_dim"),
+                row.get("inter_dim"),
+                kernel_name1,
+            )
+            continue
         if args.csv_filter:
             _kn = kernel_name1 + " " + kernel_name2
             if not any(sub in _kn for sub in args.csv_filter):
@@ -1116,6 +1150,8 @@ def _iter_csv_cases():
                 kwargs["qType"],
                 kwargs["AQDType"],
                 kwargs["WQDType"],
+                expert=kwargs["E"],
+                inter_dim=kwargs["inter_dim"],
             )
             runtime_mode = "Swiglu MXFP4"
         if expected_aq_dtype is not None and kwargs["AQDType"] != expected_aq_dtype:
@@ -1277,7 +1313,7 @@ def _runtime_situv2_mxfp4_q_dtype_a(q_type, wq_dtype):
 
 
 def _runtime_swiglu_mxfp4_q_dtype_a(
-    token, act_type, gate_mode, q_type, aq_dtype, wq_dtype
+    token, act_type, gate_mode, q_type, aq_dtype, wq_dtype, expert=None, inter_dim=None
 ):
     """Return the q_dtype_a that fused_moe will select for Swiglu MXFP4."""
     if act_type != aiter.ActivationType.Swiglu:
@@ -1289,6 +1325,10 @@ def _runtime_swiglu_mxfp4_q_dtype_a(
 
     gate_mode = GateMode(gate_mode)
     if gate_mode == GateMode.SEPARATED:
+        # Shapes kept on bf16 activations at every token count (a workaround,
+        # see moev2.policy._SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES); mirror fused_moe.
+        if (expert, inter_dim) in aiter.fused_moe._SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES:
+            return dtypes.bf16
         bound = int(os.environ.get("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "256"))
         return dtypes.bf16 if token < bound else dtypes.fp4x2
 
@@ -1327,6 +1367,8 @@ def _moe_2stage_route_workspace_skip_reason(kwargs):
         M=token,
         hidden_dtype=kwargs["dtype"],
         gfx=get_gfx(),
+        expert=kwargs["E"],
+        inter_dim=kwargs["inter_dim"],
     )
     if q_dtype_a is None:
         return None
@@ -2503,6 +2545,214 @@ def test_output_buffer_contract():
     aiter.logger.info("moe_2stage: output buffer contract passed")
 
 
+def test_relu2_gate_only_regression():
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info("skip Relu2 gate-only regression on %s", get_gfx_runtime())
+        return
+    model_dim, inter_dim, E, topk = 7168, 256, 257, 9
+    dispatched = []
+    orig_ck_moe_stage1 = ck_moe_stage1
+
+    def _tracking_ck_moe_stage1(*args, **kwargs):
+        dispatched.append(True)
+        return orig_ck_moe_stage1(*args, **kwargs)
+
+    import aiter.fused_moe as _fused_moe_mod
+
+    for token in (1, 16, 32, 64, 128):
+        dispatched.clear()
+        _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
+        try:
+            torch.manual_seed(0)
+            test_fmoe(
+                dtype=torch.bfloat16,
+                token=token,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                E=E,
+                topk=topk,
+                actType=aiter.ActivationType.Relu2,
+                gateMode=GateMode.SEPARATED.value,
+                qType=aiter.QuantType.No,
+                AQDType=None,
+                WQDType=None,
+                use_g1u1=False,
+                strict_accuracy=True,
+                check_aot_cache=False,
+            )
+        finally:
+            _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+        assert dispatched, (
+            f"{token=}: expected the legacy ck_moe_stage1 path to be used for "
+            f"gate-only no-quant BF16 Relu2, but it was never dispatched"
+        )
+    aiter.logger.info("moe_2stage: Relu2 gate-only multi-expert regression test passed")
+
+
+def test_relu2_rejects_unsupported_quant_configs():
+    """ReLU2 must reject quant/dtype combinations with no validated kernel
+    instance (e.g. per_1x128 FP8 blockscale) instead of silently dispatching
+    to an untested instance."""
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 unsupported-quant-config rejection on %s", get_gfx_runtime()
+        )
+        return
+    model_dim, inter_dim, E, topk = 7168, 256, 257, 9
+
+    # per_1x128 FP8 blockscale: no ReLU2 kernel instance exists for this
+    # quant/activation combination anywhere in the codegen pipeline.
+    try:
+        get_2stage_cfgs(
+            get_padded_M(128),
+            model_dim,
+            inter_dim,
+            E,
+            topk,
+            torch.bfloat16,
+            dtypes.fp8,
+            dtypes.fp8,
+            aiter.QuantType.per_1x128,
+            False,
+            aiter.ActivationType.Relu2,
+            False,
+            0,
+            0,
+            True,
+            GateMode.SEPARATED.value,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Relu2 + per_1x128, none raised"
+        )
+    except NotImplementedError:
+        pass
+
+    # per_1x32 (CK-Tile route) with a non-fp4x2 weight dtype: the only
+    # validated CK-Tile ReLU2 weight dtype is fp4x2.
+    try:
+        get_2stage_cfgs(
+            get_padded_M(128),
+            6144,
+            512,
+            129,
+            5,
+            torch.bfloat16,
+            dtypes.bf16,
+            dtypes.bf16,
+            aiter.QuantType.per_1x32,
+            False,
+            aiter.ActivationType.Relu2,
+            False,
+            0,
+            0,
+            True,
+            GateMode.SEPARATED.value,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Relu2 per_1x32 with "
+            "non-fp4x2 weight dtype, none raised"
+        )
+    except NotImplementedError:
+        pass
+
+    # Sanity: both genuinely supported combinations must still be accepted.
+    get_2stage_cfgs(
+        get_padded_M(128),
+        model_dim,
+        inter_dim,
+        E,
+        topk,
+        torch.bfloat16,
+        None,
+        None,
+        aiter.QuantType.No,
+        False,
+        aiter.ActivationType.Relu2,
+        False,
+        0,
+        0,
+        True,
+        GateMode.SEPARATED.value,
+    )
+    get_2stage_cfgs(
+        get_padded_M(128),
+        6144,
+        512,
+        129,
+        5,
+        torch.bfloat16,
+        dtypes.bf16,
+        dtypes.fp4x2,
+        aiter.QuantType.per_1x32,
+        False,
+        aiter.ActivationType.Relu2,
+        False,
+        0,
+        0,
+        True,
+        GateMode.SEPARATED.value,
+        opus_weights_shuffled=True,
+    )
+    aiter.logger.info(
+        "moe_2stage: Relu2 unsupported-quant-config rejection test passed"
+    )
+
+
+def test_relu2_stage1_rejects_unsafe_args():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    E, model_dim, inter_dim, topk, token = 4, 128, 64, 2, 8
+    w1 = torch.randn(E, inter_dim, model_dim, dtype=torch.bfloat16, device=device)
+    w2 = torch.randn(E, model_dim, inter_dim, dtype=torch.bfloat16, device=device)
+    hidden_states = torch.randn(token, model_dim, dtype=torch.bfloat16, device=device)
+    sorted_token_ids = torch.zeros(token * topk, dtype=torch.int32, device=device)
+    sorted_expert_ids = torch.zeros(token * topk, dtype=torch.int32, device=device)
+    num_valid_ids = torch.tensor([token * topk], dtype=torch.int32, device=device)
+
+    def make_out(width):
+        return torch.empty(token * topk, width, dtype=torch.bfloat16, device=device)
+
+    # sorted_weights must be rejected for Relu2, regardless of output shape.
+    try:
+        aiter.ck_moe_stage1_fwd(
+            hidden_states,
+            w1,
+            w2,
+            sorted_token_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            make_out(inter_dim),
+            topk,
+            sorted_weights=torch.ones(token * topk, dtype=torch.float32, device=device),
+            activation=aiter.ActivationType.Relu2,
+        )
+        raise AssertionError(
+            "expected ValueError for Relu2 + sorted_weights, none raised"
+        )
+    except ValueError:
+        pass
+
+    # A gated-style half-width output buffer must be rejected for Relu2.
+    try:
+        aiter.ck_moe_stage1_fwd(
+            hidden_states,
+            w1,
+            w2,
+            sorted_token_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            make_out(inter_dim // 2),
+            topk,
+            activation=aiter.ActivationType.Relu2,
+        )
+        raise AssertionError(
+            "expected ValueError for Relu2 with undersized output, none raised"
+        )
+    except ValueError:
+        pass
+
+    aiter.logger.info("moe_2stage: Relu2 stage1 unsafe-args rejection test passed")
+
+
 def test_swiglu_mxfp4_nonsplit_nobias_dispatch():
     if get_gfx() != "gfx950":
         aiter.logger.info(
@@ -2763,6 +3013,55 @@ def test_swiglu_limit_guards():
     q = aiter.QuantType.No
     raises(NotImplementedError, ck, *([None] * 11), quant_type=q, **kw)
     raises(NotImplementedError, asm, *([None] * 9), ksplit=0, **kw)
+
+
+def test_fused_moe_2stages_rejects_run_1stage():
+    """fused_moe_2stages must refuse 1-stage metadata (ROCm/aiter#7888).
+
+    A run_1stage stage1 is a complete kernel with its own argument list and
+    sort; running it as stage 1 of 2 either crashed on its arguments or fed
+    stage2 a finished result. Force the flag through _metadata_transform with
+    stub stages, so the check needs no 1-stage kernel for the probe shape.
+    """
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    dtype = dtypes.bf16
+    i32 = dtypes.i32
+    calls = []
+
+    def stage(name):
+        def stub(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(f"{name} must not run for run_1stage metadata")
+
+        return stub
+
+    def force_run_1stage(metadata):
+        # replace(), not assignment: get_2stage_cfgs is lru_cached, so mutating
+        # the returned metadata would leak the stubs into later calls.
+        return replace(
+            metadata, run_1stage=True, stage1=stage("stage1"), stage2=stage("stage2")
+        )
+
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtype),
+            torch.randn((E, inter_dim * 2, model_dim), dtype=dtype),
+            torch.randn((E, model_dim, inter_dim), dtype=dtype),
+            topk,
+            torch.arange(token, dtype=i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=i32),
+            torch.tensor([token], dtype=i32),
+            torch.empty((token, model_dim), dtype=dtype),
+            True,
+            32,
+            _metadata_transform=force_run_1stage,
+        )
+    except NotImplementedError as e:
+        assert "run_1stage" in str(e), e
+    else:
+        raise AssertionError("fused_moe_2stages accepted run_1stage metadata")
+    assert not calls, f"stages ran before the run_1stage check: {calls}"
 
 
 def run_blockscale_limit_cases():
@@ -3231,9 +3530,13 @@ if args.bm16_scale_boundary:
 else:
     test_output_buffer_contract()
     test_swiglu_limit_guards()
+    test_fused_moe_2stages_rejects_run_1stage()
     if get_gfx() in ("gfx942", "gfx950"):
         run_blockscale_limit_cases()
     run_plain_fp8_limit_cases()
+    test_relu2_gate_only_regression()
+    test_relu2_rejects_unsupported_quant_configs()
+    test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
     test_swiglu_oai_flat_dispatch()
@@ -3291,53 +3594,62 @@ def _write_bench_csv(rows):
 
 df = []
 seen = 0
-for kwargs, extras in case_iter:
-    seen += 1
-    skip_reason = _moe_2stage_skip_reason(kwargs)
-    if skip_reason is not None:
-        aiter.logger.warning(
-            "skip moe_2stage case: %s (%s)",
-            _format_moe_2stage_case(kwargs),
-            skip_reason,
-        )
-        continue
-    _old_moe_bound = os.environ.get("AITER_BF16_FP8_MOE_BOUND")
-    _force_moe_bound_zero = (
-        kwargs["qType"],
-        kwargs["AQDType"],
-        kwargs["WQDType"],
-    ) in (_PER1X32_BF16_FP4, _PER1X32_FP8_FP4)
-    if _force_moe_bound_zero:
-        os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
-    try:
-        aot_guard = (
-            run_only_env() if kwargs.get("check_aot_cache", False) else nullcontext()
-        )
-        with aot_guard:
-            ret = test_fmoe(
-                **kwargs, kernel_bench=args.kernel, ref_dtype=args.ref_dtype
+try:
+    for kwargs, extras in case_iter:
+        seen += 1
+        skip_reason = _moe_2stage_skip_reason(kwargs)
+        if skip_reason is not None:
+            aiter.logger.warning(
+                "skip moe_2stage case: %s (%s)",
+                _format_moe_2stage_case(kwargs),
+                skip_reason,
             )
-    except torch.cuda.OutOfMemoryError as exc:
-        aiter.logger.warning(
-            "skip moe_2stage case after OOM: %s (%s)",
-            _format_moe_2stage_case(kwargs),
-            exc,
-        )
-        ret = None
-    finally:
+            continue
+        _old_moe_bound = os.environ.get("AITER_BF16_FP8_MOE_BOUND")
+        _force_moe_bound_zero = (
+            kwargs["qType"],
+            kwargs["AQDType"],
+            kwargs["WQDType"],
+        ) in (_PER1X32_BF16_FP4, _PER1X32_FP8_FP4)
         if _force_moe_bound_zero:
-            if _old_moe_bound is None:
-                os.environ.pop("AITER_BF16_FP8_MOE_BOUND", None)
-            else:
-                os.environ["AITER_BF16_FP8_MOE_BOUND"] = _old_moe_bound
-        # Reclaim per-case VRAM to avoid OOM under fragmentation.
-        gc.collect()
-        torch.cuda.empty_cache()
-    if ret is None:
-        continue
-    ret.update(extras)
-    df.append(ret)
-    _write_bench_csv(df)
+            os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
+        try:
+            aot_guard = (
+                run_only_env()
+                if kwargs.get("check_aot_cache", False)
+                else nullcontext()
+            )
+            with aot_guard:
+                ret = test_fmoe(
+                    **kwargs, kernel_bench=args.kernel, ref_dtype=args.ref_dtype
+                )
+        except torch.cuda.OutOfMemoryError as exc:
+            aiter.logger.warning(
+                "skip moe_2stage case after OOM: %s (%s)",
+                _format_moe_2stage_case(kwargs),
+                exc,
+            )
+            ret = None
+        finally:
+            if _force_moe_bound_zero:
+                if _old_moe_bound is None:
+                    os.environ.pop("AITER_BF16_FP8_MOE_BOUND", None)
+                else:
+                    os.environ["AITER_BF16_FP8_MOE_BOUND"] = _old_moe_bound
+            # Reclaim per-case VRAM to avoid OOM under fragmentation.
+            gc.collect()
+            torch.cuda.empty_cache()
+        if ret is None:
+            continue
+        ret.update(extras)
+        df.append(ret)
+        _write_bench_csv(df)
+finally:
+    # Close the case generators here: a case that raises leaves them suspended,
+    # and `_iter_with_env` would then restore the environment only at interpreter
+    # shutdown, after `os` is torn down.
+    for _it in _case_iters:
+        _it.close()
 
 aiter.logger.info(
     "moe_2stage: scanned %d cases, recorded %d results (skipped %d)",
