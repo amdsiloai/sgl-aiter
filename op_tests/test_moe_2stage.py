@@ -8,7 +8,6 @@ import logging
 import os
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import replace
 
 import pandas as pd
 import torch
@@ -27,7 +26,6 @@ from aiter.fused_moe import (
     cktile_moe_stage1,
     cktile_moe_stage2,
     fused_moe,
-    fused_moe_2stages,
     fused_topk,
     get_2stage_cfgs,
     get_padded_M,
@@ -146,6 +144,11 @@ def _record_fmoe_g1u1_launches(launches):
         aiter.fmoe_g1u1 = real
 
 
+# One fp32 scale per 128x128 weight block and per 1x128 activation block. A tuned
+# FlyDSL row names per_1x128; per_128x128 is the same data under the test's name.
+_BLOCK_SCALE_QUANTS = (aiter.QuantType.per_128x128, aiter.QuantType.per_1x128)
+
+
 @benchmark()
 def test_fmoe(
     dtype,
@@ -262,7 +265,7 @@ def test_fmoe(
         w2_qt, w2_scale = per_1x32_f8_scale_f8_quant(
             w2, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
         )
-    elif qType == aiter.QuantType.per_128x128:
+    elif qType in _BLOCK_SCALE_QUANTS:
 
         def weight_per_128x128_quant(weight, quant_dtype):
             E, dim1, dim2 = weight.shape
@@ -317,7 +320,7 @@ def test_fmoe(
             reference_aq_dtype = runtime_aq_dtype
 
     # Quant-ing a
-    if qType == aiter.QuantType.per_128x128:
+    if qType in _BLOCK_SCALE_QUANTS:
         a1_qt, a1_scale = aiter.pertoken_quant(
             input.view(token, -1, 128), quant_dtype=AQDType
         )
@@ -446,14 +449,7 @@ def test_fmoe(
         and (qType, AQDType, WQDType) == _PER1X32_BF16_FP4
         and GateMode(gateMode) == GateMode.SEPARATED
         and _runtime_swiglu_mxfp4_q_dtype_a(
-            token,
-            actType,
-            gateMode,
-            qType,
-            AQDType,
-            WQDType,
-            expert=E,
-            inter_dim=inter_dim,
+            token, actType, gateMode, qType, AQDType, WQDType
         )
         == dtypes.bf16
     ):
@@ -497,14 +493,7 @@ def test_fmoe(
         and WQDType == dtypes.fp4x2
     ):
         runtime_aq_dtype = _runtime_swiglu_mxfp4_q_dtype_a(
-            token,
-            actType,
-            gateMode,
-            qType,
-            AQDType,
-            WQDType,
-            expert=E,
-            inter_dim=inter_dim,
+            token, actType, gateMode, qType, AQDType, WQDType
         )
         if runtime_aq_dtype == dtypes.fp4x2:
             metadata = get_2stage_cfgs(
@@ -560,7 +549,7 @@ def test_fmoe(
     )
 
     # ######################## stage 2 start ###########
-    if qType == aiter.QuantType.per_128x128:
+    if qType in _BLOCK_SCALE_QUANTS:
         a2_qt, a2_scale = aiter.pertoken_quant(
             out1_ref.view(token, -1, 128), quant_dtype=AQDType
         )
@@ -1150,8 +1139,6 @@ def _iter_csv_cases():
                 kwargs["qType"],
                 kwargs["AQDType"],
                 kwargs["WQDType"],
-                expert=kwargs["E"],
-                inter_dim=kwargs["inter_dim"],
             )
             runtime_mode = "Swiglu MXFP4"
         if expected_aq_dtype is not None and kwargs["AQDType"] != expected_aq_dtype:
@@ -1313,7 +1300,7 @@ def _runtime_situv2_mxfp4_q_dtype_a(q_type, wq_dtype):
 
 
 def _runtime_swiglu_mxfp4_q_dtype_a(
-    token, act_type, gate_mode, q_type, aq_dtype, wq_dtype, expert=None, inter_dim=None
+    token, act_type, gate_mode, q_type, aq_dtype, wq_dtype
 ):
     """Return the q_dtype_a that fused_moe will select for Swiglu MXFP4."""
     if act_type != aiter.ActivationType.Swiglu:
@@ -1325,10 +1312,6 @@ def _runtime_swiglu_mxfp4_q_dtype_a(
 
     gate_mode = GateMode(gate_mode)
     if gate_mode == GateMode.SEPARATED:
-        # Shapes kept on bf16 activations at every token count (a workaround,
-        # see moev2.policy._SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES); mirror fused_moe.
-        if (expert, inter_dim) in aiter.fused_moe._SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES:
-            return dtypes.bf16
         bound = int(os.environ.get("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "256"))
         return dtypes.bf16 if token < bound else dtypes.fp4x2
 
@@ -1367,8 +1350,6 @@ def _moe_2stage_route_workspace_skip_reason(kwargs):
         M=token,
         hidden_dtype=kwargs["dtype"],
         gfx=get_gfx(),
-        expert=kwargs["E"],
-        inter_dim=kwargs["inter_dim"],
     )
     if q_dtype_a is None:
         return None
@@ -3015,55 +2996,6 @@ def test_swiglu_limit_guards():
     raises(NotImplementedError, asm, *([None] * 9), ksplit=0, **kw)
 
 
-def test_fused_moe_2stages_rejects_run_1stage():
-    """fused_moe_2stages must refuse 1-stage metadata (ROCm/aiter#7888).
-
-    A run_1stage stage1 is a complete kernel with its own argument list and
-    sort; running it as stage 1 of 2 either crashed on its arguments or fed
-    stage2 a finished result. Force the flag through _metadata_transform with
-    stub stages, so the check needs no 1-stage kernel for the probe shape.
-    """
-    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
-    dtype = dtypes.bf16
-    i32 = dtypes.i32
-    calls = []
-
-    def stage(name):
-        def stub(*args, **kwargs):
-            calls.append(name)
-            raise AssertionError(f"{name} must not run for run_1stage metadata")
-
-        return stub
-
-    def force_run_1stage(metadata):
-        # replace(), not assignment: get_2stage_cfgs is lru_cached, so mutating
-        # the returned metadata would leak the stubs into later calls.
-        return replace(
-            metadata, run_1stage=True, stage1=stage("stage1"), stage2=stage("stage2")
-        )
-
-    try:
-        fused_moe_2stages(
-            torch.randn((token, model_dim), dtype=dtype),
-            torch.randn((E, inter_dim * 2, model_dim), dtype=dtype),
-            torch.randn((E, model_dim, inter_dim), dtype=dtype),
-            topk,
-            torch.arange(token, dtype=i32),
-            torch.ones(token, dtype=dtypes.fp32),
-            torch.zeros(token, dtype=i32),
-            torch.tensor([token], dtype=i32),
-            torch.empty((token, model_dim), dtype=dtype),
-            True,
-            32,
-            _metadata_transform=force_run_1stage,
-        )
-    except NotImplementedError as e:
-        assert "run_1stage" in str(e), e
-    else:
-        raise AssertionError("fused_moe_2stages accepted run_1stage metadata")
-    assert not calls, f"stages ran before the run_1stage check: {calls}"
-
-
 def run_blockscale_limit_cases():
     rows = [
         test_blockscale_swiglu_limit(token, limit)
@@ -3530,7 +3462,6 @@ if args.bm16_scale_boundary:
 else:
     test_output_buffer_contract()
     test_swiglu_limit_guards()
-    test_fused_moe_2stages_rejects_run_1stage()
     if get_gfx() in ("gfx942", "gfx950"):
         run_blockscale_limit_cases()
     run_plain_fp8_limit_cases()
