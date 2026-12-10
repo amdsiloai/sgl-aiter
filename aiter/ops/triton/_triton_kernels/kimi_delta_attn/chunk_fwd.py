@@ -117,6 +117,8 @@ def chunk_delta_attn_fwd(
         out:                Optional contiguous output buffer, same shape as
                             ``v``. FlashKDA-only, like ``state_cache``.
         state_cache:        Optional paged fp32 V-first cache. FlashKDA-only.
+        cu_seqlens_cpu:     Optional host copy of ``cu_seqlens``. When given,
+                            ``cu_seqlens`` is not read back to the host.
 
     Returns:
         (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg)
@@ -161,10 +163,6 @@ def chunk_delta_attn_fwd(
         raise ValueError(
             f"`chunk_size` must be either 32 or 64 for chunk_delta_attn, got {chunk_size}."
         )
-
-    host_plan = use_flash_kda and cu_seqlens_cpu is not None
-    if chunk_indices is None and cu_seqlens is not None and not host_plan:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
 
     if state_cache is not None and not use_flash_kda:
         raise ValueError(
@@ -213,6 +211,9 @@ def chunk_delta_attn_fwd(
 
     # The kernels below index q, k, v, g and beta with packed strides.
     q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
+
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu)
 
     # ------------------------------------------------------------------
     # Step 0 — Optional QK L2 normalization (matches FLA API)
