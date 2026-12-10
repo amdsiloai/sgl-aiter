@@ -62,6 +62,7 @@ from aiter.moev2.execute.output import (
     _validate_output_buffer_no_overlap,
 )
 from aiter.moev2.policy import (  # noqa: F401
+    _SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES,
     _SWIGLU_MXFP4_BF16_BOUND,
     _bound_split,
     _normalize_mxfp4_activation_params,
@@ -597,6 +598,8 @@ def _resolve_quant_dtypes(
     gate_mode,
     a1_scale,
     dtype,
+    expert=None,
+    inter_dim=None,
 ):
     """Pick the activation/weight quant dtypes for a 2-stage MoE launch.
 
@@ -627,6 +630,8 @@ def _resolve_quant_dtypes(
         has_a1_scale=a1_scale is not None,
         gfx=get_gfx_runtime(),
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+        expert=expert,
+        inter_dim=inter_dim,
     )
     return dtype, quant_type, q_dtype_a, q_dtype_w
 
@@ -1173,7 +1178,16 @@ def _fused_moe_impl(
             f" {gate_mode.value!r}"
         )
     dtype, quant_type, q_dtype_a, q_dtype_w = _resolve_quant_dtypes(
-        config_M, hidden_states, w1, quant_type, activation, gate_mode, a1_scale, dtype
+        config_M,
+        hidden_states,
+        w1,
+        quant_type,
+        activation,
+        gate_mode,
+        a1_scale,
+        dtype,
+        expert=E,
+        inter_dim=inter_dim,
     )
     if post_gemm2_rms_weight is not None:
         # route weights cannot be applied in stage1 or during scatter before normalization
