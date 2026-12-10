@@ -68,9 +68,7 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils imp
     exp,
     exp2,
     input_guard,
-)
-from aiter.ops.triton._triton_kernels.kimi_delta_attn.utils.index import (
-    seq_bounds,
+    tensor_cache,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
@@ -1123,9 +1121,16 @@ def _choose_chunks_per_seg(n_chunks_max, n_seqs, H, V, nchs=None, one_wave=True)
     return max(1, min(n_chunks_max, 1 << round(math.log2(n_chunks_max / segs))))
 
 
-def _align4(n: int) -> int:
-    # 16 bytes of int32: fast_launch keys on 16-byte pointer alignment.
-    return -(-n // 4) * 4
+@tensor_cache
+def _seq_bounds(cu_seqlens: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """``(bos, eos)`` per sequence.
+
+    Cached because reading it is a device-to-host copy issued after the prepare
+    kernel has been queued, so an uncached call stalls the host on that kernel
+    on every invocation rather than only on the first.
+    """
+    bounds = cu_seqlens.tolist()
+    return tuple((bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1))
 
 
 @functools.lru_cache(maxsize=64)
@@ -1507,8 +1512,8 @@ def flash_kda_fwd(
         output_final_state: Allocate and return the final state.
         state_v_first:      V-first state layout.
         cu_seqlens:         ``[N + 1]`` for varlen; ``B`` must be 1.
-        chunk_indices:      Output of ``prepare_chunk_indices``; built here
-                            from the sequence bounds when omitted.
+        chunk_indices:      Output of ``prepare_chunk_indices``; computed here
+                            when omitted.
         chunks_per_seg:     Segment length for the parallel scan. None picks a
                             value from the head count; <= 0 disables it.
         out:                Optional output buffer, same shape as ``v``, and
@@ -1541,10 +1546,8 @@ def flash_kda_fwd(
                             sequence length writes nothing. gfx950 Gluon only.
         checkpoint_state_indices: Integer ``[N]`` destination row per sequence
                             (default: row ``n``); a negative row writes nothing.
-        cu_seqlens_cpu:     ``cu_seqlens`` on the host, trusted to hold the same
-                            values. When given, ``cu_seqlens`` is never read
-                            back to the host; otherwise it is read once per
-                            tensor (``seq_bounds``).
+        cu_seqlens_cpu:     CPU copy of ``cu_seqlens``: the plan is built from it,
+                            with no device read-back.
 
     Returns:
         ``(o, final_state)`` with ``o`` shaped like ``v``. ``final_state`` is
@@ -1665,7 +1668,7 @@ def flash_kda_fwd(
             bounds = list((c_int * (N + 1)).from_address(cu_seqlens_cpu.data_ptr()))
             host_seqs = tuple(itertools.pairwise(bounds))
         else:
-            host_seqs = seq_bounds(cu_seqlens)
+            host_seqs = _seq_bounds(cu_seqlens)
         host_tiles = _host_tiles(host_seqs, C, cu_seqlens.dtype, dev, scope)
         if chunk_indices is None:
             chunk_indices = host_tiles[0]
@@ -1697,7 +1700,9 @@ def flash_kda_fwd(
         seqs = tuple((b * T, b * T + T) for b in range(B))
 
     # Longest sequence in chunks: segmentation is judged per sequence, and
-    # passing it as the segment length is what disables segmentation.
+    # passing it as the segment length is what disables segmentation. Resolved
+    # here rather than next to _build_segments because K1 launches first and the
+    # cache modifiers below depend on the answer.
     n_chunks_max = max(triton.cdiv(eos - bos, C) for bos, eos in seqs)
     nchs = [triton.cdiv(eos - bos, C) for bos, eos in seqs]
     if chunks_per_seg is None:

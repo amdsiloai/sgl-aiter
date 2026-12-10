@@ -62,7 +62,6 @@ from aiter.moev2.execute.output import (
     _validate_output_buffer_no_overlap,
 )
 from aiter.moev2.policy import (  # noqa: F401
-    _SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES,
     _SWIGLU_MXFP4_BF16_BOUND,
     _bound_split,
     _normalize_mxfp4_activation_params,
@@ -598,8 +597,6 @@ def _resolve_quant_dtypes(
     gate_mode,
     a1_scale,
     dtype,
-    expert=None,
-    inter_dim=None,
 ):
     """Pick the activation/weight quant dtypes for a 2-stage MoE launch.
 
@@ -630,8 +627,6 @@ def _resolve_quant_dtypes(
         has_a1_scale=a1_scale is not None,
         gfx=get_gfx_runtime(),
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-        expert=expert,
-        inter_dim=inter_dim,
     )
     return dtype, quant_type, q_dtype_a, q_dtype_w
 
@@ -1178,16 +1173,7 @@ def _fused_moe_impl(
             f" {gate_mode.value!r}"
         )
     dtype, quant_type, q_dtype_a, q_dtype_w = _resolve_quant_dtypes(
-        config_M,
-        hidden_states,
-        w1,
-        quant_type,
-        activation,
-        gate_mode,
-        a1_scale,
-        dtype,
-        expert=E,
-        inter_dim=inter_dim,
+        config_M, hidden_states, w1, quant_type, activation, gate_mode, a1_scale, dtype
     )
     if post_gemm2_rms_weight is not None:
         # route weights cannot be applied in stage1 or during scatter before normalization
@@ -3838,15 +3824,9 @@ def get_2stage_cfgs(
             return None
         return dict(row)
 
-    # FP8 wins when both are set, as in _flydsl_v2_stage2_wrapper.
-    route_rows_switch = None
-    if _flydsl_stage2_fp8_enabled():
-        route_rows_switch = "AITER_FLYDSL_STAGE2_FP8=1"
-    elif _mxfp4_intermediate_enabled():
-        route_rows_switch = "AITER_MXFP4_INTERMEDIATE=1"
-    if config_file is None and not limit_tag and route_rows_switch:
-        # Rows that are fastest when stage 2 writes FP8 or MXFP4 route rows, e.g.
-        # a FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
+    if config_file is None and not limit_tag and _flydsl_stage2_fp8_enabled():
+        # Rows that are fastest when stage 2 writes FP8 route rows, e.g. a
+        # FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
         if cfg_2stages_stage2_fp8 is None:
             # Exact act_type only: through the act_type-agnostic dict, a Silu row
             # would replace the main row of another activation.
@@ -3858,7 +3838,7 @@ def get_2stage_cfgs(
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (cfg is None or fp8_tier >= cfg_tier):
             logger.info(
-                f"[fused_moe] {route_rows_switch}: using the stage2 FP8 row for {keys}"
+                f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for {keys}"
             )
             cfg = fp8_cfg
     if (
@@ -4211,11 +4191,9 @@ def get_2stage_cfgs(
                     "using default heuristics"
                 )
 
-    # Runtime SiLU clamping runs only in CK stage 1 (in its non-split epilogue, or
-    # in silu_and_mul after a per_1x128 split-K reduction) and, for gfx942
-    # per-token FP8, in the FlyDSL backend. Apart from those FlyDSL rows, tuned
-    # rows are kept only for non-split CK SiLU kernels, so ASM 1-stage, split-K
-    # and other FlyDSL whole-graph rows are rejected before they resolve.
+    # Runtime SiLU clamping is supported only by the non-split CK stage-1 epilogue
+    # and, for gfx942 per-token FP8, the FlyDSL backend, so it must reject ASM
+    # 1-stage and other FlyDSL whole-graph rows before they resolve.
     clamp_silu_limit = (
         bool(swiglu_limit)
         and q_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
@@ -4680,10 +4658,8 @@ def get_2stage_cfgs(
         kernelName2 = kernelName2.replace("_afp4_", "_afp8_", 1)
 
     if clamp_silu_limit:
-        # Only per_1x128 has a CK split-K stage 1 that clamps after the reduction
-        # (ck_moe_stage1); the other clamped types run non-split.
-        if q_type != QuantType.per_1x128:
-            ksplit = 0
+        # Deliberately override tuned, heuristic and AITER_KSPLIT selections.
+        ksplit = 0
         run_1stage = False
 
     reroute_a16wmix_bf16 = _can_reroute_bf16_to_a16wmix(
@@ -4815,43 +4791,21 @@ def get_2stage_cfgs(
             and q_dtype_w == dtypes.fp4x2
         )
         _s1_fp4q = is_flydsl1 and "_fp4" in kernelName1.split("_t")[-1]
-        # Given a pad, stage 1 may leave that many trailing columns of its uninitialized
-        # output unwritten, so it gets only the columns its stage 2 skips: the Opus stage
-        # 2 reads the unpadded width, the v1 FlyDSL one skips whole 128-column blocks of
-        # the last K tile it runs with (resolve_flydsl_stage2_tile_k), CK-Tile whole
-        # 128-column blocks, and the v2 layout and CK ones read every column. Stage 1
-        # computes the others: zero from w1's zero padding, times w2's zero padding.
-        if is_opus2:
-            stage1_inter_dim_pad = intermediate_pad
-        elif is_flydsl2 and not is_flydsl2_layout:
-            flydsl_moe_kernels = _get_flydsl_moe_kernels()
-            params2 = flydsl_moe_kernels.get_flydsl_kernel_params(kernelName2)
-            if params2 is None:
-                raise ValueError(f"Invalid FlyDSL GEMM2 kernel name: {kernelName2}")
-            tile_k2 = flydsl_moe_kernels.resolve_flydsl_stage2_tile_k(
-                inter_dim, params2["tile_k"]
-            )
-            stage1_inter_dim_pad = min(tile_k2, intermediate_pad // 128 * 128)
-        elif is_cktile2:
-            stage1_inter_dim_pad = intermediate_pad // 128 * 128
-        else:
-            stage1_inter_dim_pad = 0
         if is_opus1:
             stage1_func = functools.partial(
                 _opus_a8w4_stage1_wrapper,
                 kernelName=kernelName1,
                 activation=activation,
                 block_m=block_m,
-                inter_dim_pad=stage1_inter_dim_pad,
+                inter_dim_pad=intermediate_pad,
             )
         elif is_flydsl1:
             stage1_func = functools.partial(
                 _flydsl_stage1_wrapper,
                 kernelName=kernelName1,
                 activation=activation,
-                inter_dim_pad=stage1_inter_dim_pad,
+                inter_dim_pad=intermediate_pad,
                 model_dim_pad=hidden_pad,
-                stage2_skips_inter_pad=is_flydsl2_layout,
             )
         else:
             stage1_func = functools.partial(
@@ -4875,7 +4829,6 @@ def get_2stage_cfgs(
                 model_dim=model_dim,
                 inter_dim=inter_dim,
                 num_experts=expert,
-                inter_dim_pad=intermediate_pad,
             )
         elif is_flydsl2:
             stage2_func = functools.partial(
@@ -5219,12 +5172,10 @@ def get_2stage_cfgs(
         _min_split_k = 2 if swiglu_mxfp4_bf16_cktile else 1
         _split_k = max(int(ksplit), _min_split_k)
         _cktile_block_m = 16 if token < 2048 else 32 if token < 16384 else 64
-        # CK-Tile skips the last n_pad_zeros rows of w1: only up's pad on "standard"
-        _n_pad_halves = 2 if use_g1u1 and not swiglu_mxfp4_bf16_cktile else 1
         return MOEMetadata(
             functools.partial(
                 cktile_moe_stage1,
-                n_pad_zeros=intermediate_pad // 64 * 64 * _n_pad_halves,
+                n_pad_zeros=intermediate_pad // 64 * 64 * (2 if use_g1u1 else 1),
                 k_pad_zeros=hidden_pad // 128 * 128,
                 activation=activation,
                 split_k=_split_k,
@@ -5568,19 +5519,6 @@ def fused_moe_2stages(
             # Main's fused prequant already writes the E8M0 scale layout consumed by
             # replacement GEMM1 on the default Opus auxiliary path.
             metadata = replace(metadata, prequant=True)
-    if metadata.run_1stage:
-        # A run_1stage metadata.stage1 is a complete single-call kernel (e.g.
-        # fused_moe_1stage), not stage 1 of a pipeline: it takes different
-        # arguments, may need the raw top-k routing instead of host-sorted ids
-        # (FLAT asm modes), and returns the final output. Only
-        # _fused_moe_impl knows how to sort for and dispatch it, so refuse
-        # here rather than crash on an argument mismatch or feed stage2 a
-        # finished result. Reachable when a direct caller's shape resolves to
-        # a 1-stage config, or through _metadata_transform.
-        raise NotImplementedError(
-            "fused_moe_2stages cannot run a 1-stage MoE kernel "
-            "(metadata.run_1stage=True); call fused_moe / _fused_moe_impl instead."
-        )
     # gfx942 a8w4 (fp8 A x mxfp4 W, `_g942` stage-1 names): stage 1 is
     # compile_gemm1_a8w4_gfx942 (moe_2stage_a16wmix), which also returns its own
     # sorted bf16 intermediate, consumed by the a16w4 stage 2 as is -- no out buffer,
@@ -5765,7 +5703,7 @@ def fused_moe_2stages(
     need_bias_support = _needs_swiglu_bias_support(dtype, quant_type)
     stage1_func = getattr(metadata.stage1, "func", metadata.stage1)
     stage2_func = getattr(metadata.stage2, "func", metadata.stage2)
-    if need_bias_support:
+    if not metadata.run_1stage and need_bias_support:
         if metadata.has_bias:
             extra_stage1_args["bias1"] = _normalize_bias_for_kernel(bias1)
             if stage1_func in (_flydsl_stage1_wrapper, cktile_moe_stage1):
