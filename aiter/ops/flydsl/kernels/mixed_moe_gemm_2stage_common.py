@@ -588,6 +588,11 @@ def compile_mixed_moe_gemm1_common(
                 numids_rsrc, fx.Int32(0), vec_width=1, dtype=T.i32
             )
 
+            numids_rsrc = ptr_rsrc(arg_num_valid_ids, fx.Int32(4))
+            num_valid_i32 = buffer_ops.buffer_load(
+                numids_rsrc, fx.Int32(0), vec_width=1, dtype=T.i32
+            )
+
             if const_expr(xcd_swizzle > 0):
                 num_xcds = 8
                 # Use the launch dimensions, including the stage2 tail padding.
