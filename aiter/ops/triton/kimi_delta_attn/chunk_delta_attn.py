@@ -23,9 +23,10 @@ Notes on the fla-compatible surface:
       kernel reads it. Since this path is forward-only and returns no scratch,
       honouring ``True`` would allocate and write a ``T x HV x K`` tensor that
       nothing can observe, so the flag is pinned off internally.
-    * ``allow_neg_eigval`` / ``return_intermediate_states`` / ``cp_context`` /
-      ``cu_seqlens_cpu`` have no counterpart yet and are rejected rather than
-      silently ignored.
+    * ``allow_neg_eigval`` / ``return_intermediate_states`` / ``cp_context``
+      have no counterpart yet and are rejected rather than silently ignored.
+    * ``cu_seqlens_cpu`` is used for every host-side read of the sequence
+      bounds, not only for the chunk indices as in fla.
     * Tensor arguments are made contiguous, as fla's ``@input_guard`` does,
       because some kernels below assume contiguous strides. On gfx1250 the
       FlashKDA kernels read q, k, v and g at their own token stride instead.
@@ -74,7 +75,7 @@ def chunk_kimi_delta_attn(
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
     checkpoint_state_indices: torch.Tensor | None = None,
-    cu_seqlens_cpu: torch.Tensor | None = None,
+    cu_seqlens_cpu: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     r"""
     Chunked Kimi Delta Attention forward pass using Triton (Forward only).
@@ -192,9 +193,13 @@ def chunk_kimi_delta_attn(
         checkpoint_state_indices (torch.Tensor, optional):
             Integer `[N]` destination row per sequence; a negative row skips the
             sequence. Default: row `n` for sequence `n`.
-        cu_seqlens_cpu (torch.Tensor, optional):
-            A CPU copy of `cu_seqlens`. The FlashKDA path then plans from it and
-            does not read `cu_seqlens` back from the device (no host sync).
+        cu_seqlens_cpu (torch.LongTensor, optional):
+            `cu_seqlens` on the CPU, for a caller that already holds it there.
+            Without it, the first call per `cu_seqlens` tensor reads the bounds
+            back to the host, which waits for all work queued before it. With
+            it, `cu_seqlens` is not read back and the chunk metadata is uploaded
+            without a sync. Trusted to hold the same values as `cu_seqlens`;
+            checking would need the read it avoids. Default: `None`.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor | None]:
@@ -253,6 +258,18 @@ def chunk_kimi_delta_attn(
                 "The number of initial states is expected to be equal to the number "
                 f"of input sequences, i.e., {len(cu_seqlens) - 1} rather than "
                 f"{initial_state.shape[0]}."
+            )
+    if cu_seqlens_cpu is not None:
+        if cu_seqlens is None:
+            raise ValueError("`cu_seqlens_cpu` is given without `cu_seqlens`.")
+        if (
+            cu_seqlens_cpu.device.type != "cpu"
+            or cu_seqlens_cpu.shape != cu_seqlens.shape
+        ):
+            raise ValueError(
+                "`cu_seqlens_cpu` must be a CPU tensor shaped like `cu_seqlens` "
+                f"{tuple(cu_seqlens.shape)}, got {cu_seqlens_cpu.device} "
+                f"{tuple(cu_seqlens_cpu.shape)}."
             )
     if initial_state is not None and not initial_state.is_floating_point():
         raise ValueError(
