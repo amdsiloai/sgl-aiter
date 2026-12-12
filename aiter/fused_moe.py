@@ -966,14 +966,14 @@ def fused_moe_(
     # _fused_moe_impl; DECLINED hands it back.
     if moev2_paths.any_active("op"):
         call = dict(locals())
-        v2_path = moev2_paths.route_to_v2(call, "op")
-        if v2_path is not None:
-            with moev2_hooks.legacy_globals(
-                kernel_bench_callable, _fused_decode_sort_quant_disabled
-            ):
-                out = v2_path.run(call)
-            if out is not moev2_paths.DECLINED:
-                return out
+        # The call-cache key reads the legacy globals too.
+        with moev2_hooks.legacy_globals(
+            kernel_bench_callable, _fused_decode_sort_quant_disabled
+        ):
+            v2_path = moev2_paths.route_to_v2(call, "op")
+            out = moev2_paths.DECLINED if v2_path is None else v2_path.run(call)
+        if out is not moev2_paths.DECLINED:
+            return out
     stage2_scatter = None
     if ep_source_token_map is not None:
         stage2_scatter = Stage2ScatterContext(
@@ -1029,10 +1029,11 @@ def fused_moe_(
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
-# validation and derived values, the get_2stage_cfgs key and the launches, in
-# aiter/moev2/execute/executor.py (prologue, run_two_stage, run_whole_graph) and
-# aiter/moev2/api.py (dispatch_key). Mirror changes there or coordinate with the moev2
-# owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
+# validation and derived values and the get_2stage_cfgs key in
+# aiter/moev2/execute/executor.py (prologue) and aiter/moev2/api.py (dispatch_key), the
+# rest in its segments (`execute`, `check_call`). Mirror changes there or coordinate
+# with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
+# aiter/moev2/README.md.
 def _fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1426,8 +1427,8 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
-    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
-        metadata = (resolve or get_2stage_cfgs)(
+    def _lookup_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        return (resolve or get_2stage_cfgs)(
             get_padded_M(config_M),
             model_dim,
             inter_dim,
@@ -1465,6 +1466,9 @@ def _fused_moe_impl(
             has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
             block_size_M=block_size_M,
         )
+
+    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False, resolve=None):
+        metadata = _lookup_metadata(disable_inline_sort, exclude_mxmoe, resolve)
         if (
             _stage2_override is not None
             and metadata.full_impl is not None
@@ -1472,7 +1476,7 @@ def _fused_moe_impl(
         ):
             # A staged call cannot run a whole-MoE row: ask for the two-stage
             # config such a row gives it, if it has one.
-            return _resolve_metadata(
+            metadata = _lookup_metadata(
                 disable_inline_sort, exclude_mxmoe, _staged_2stage_cfgs
             )
         return (
@@ -1614,6 +1618,14 @@ def _fused_moe_impl(
         presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     asm_mode = AsmMoeMode(metadata.flat)
     if metadata.full_impl is not None:
+        if M == 0:
+            # No tokens (an idle data-parallel rank's dummy step): the lookup
+            # rounds 0 up to the 1-token row, whose whole-graph kernels plan
+            # for at least one token, so answer here as fused_moe_2stages does.
+            return _return_output(
+                torch.empty((0, model_dim), dtype=dtype, device=hidden_states.device),
+                output,
+            )
         request = FusedMoeRequest(
             hidden_states=hidden_states,
             w1=w1,
@@ -3599,7 +3611,11 @@ def get_2stage_cfgs(
                 f"separated weight layout; gate_mode={gate_mode.value!r} "
                 "is not supported."
             )
-        _RELU2_SUPPORTED_QUANT_TYPES = (QuantType.No, QuantType.per_1x32)
+        _RELU2_SUPPORTED_QUANT_TYPES = (
+            QuantType.No,
+            QuantType.per_1x32,
+            QuantType.per_Tensor,
+        )
         if q_type not in _RELU2_SUPPORTED_QUANT_TYPES:
             raise NotImplementedError(
                 "ActivationType.Relu2 only supports q_type in "
@@ -3636,6 +3652,21 @@ def get_2stage_cfgs(
                     "ActivationType.Relu2 CK-Tile path (q_type=per_1x32, "
                     "q_dtype_w=fp4x2) has no validated kernel instance for this "
                     f"configuration: {', '.join(_unsupported_reasons)}."
+                )
+        elif q_type == QuantType.per_Tensor:
+            _gfx = get_gfx_runtime()
+            if _gfx != "gfx950":
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) is "
+                    f"only validated on gfx950; current arch={_gfx!r} has no "
+                    "validated ReLU2 per-tensor FP8 kernel instance."
+                )
+            if q_dtype_a != dtypes.fp8 or q_dtype_w != dtypes.fp8:
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) only "
+                    f"supports FP8 activations and weights; q_dtype_a={q_dtype_a!r}, "
+                    f"q_dtype_w={q_dtype_w!r} has no validated ReLU2 per-tensor "
+                    "kernel instance (e.g. INT8 is not covered)."
                 )
     # Configs are keyed on (gfx, cu_num, ...) so archs that share a cu_num
     # (e.g. gfx950 vs gfx1250, both report 256 CU) don't collide. Legacy CSVs
@@ -4240,6 +4271,7 @@ def get_2stage_cfgs(
     if blockscale_impl_row:
         from aiter.ops.flydsl.fused_moe_gfx942 import (
             BLOCK_SCALE_SORTED_CONFIG,
+            config_runs,
             row_config,
         )
 
@@ -4255,6 +4287,17 @@ def get_2stage_cfgs(
             and blockscale_ck_cfg is not None
             and row_config(cfg_name1).BLOCK_M > blockscale_ck_cfg["block_m"] == 16
             and model_dim % 512 == 0
+            # The 16-row pipeline has its own shape limits (e.g. inter_dim
+            # divisible by 256): keep the row where it cannot run the call.
+            and config_runs(
+                BLOCK_SCALE_SORTED_CONFIG,
+                token,
+                model_dim,
+                inter_dim,
+                expert,
+                topk,
+                QuantType.per_1x128,
+            )
         ):
             # The row's tile was tuned for its token count, but the count of
             # live rows is a device value the host cannot read: with few of
@@ -4797,20 +4840,47 @@ def get_2stage_cfgs(
             and q_dtype_w == dtypes.fp4x2
         )
         _s1_fp4q = is_flydsl1 and "_fp4" in kernelName1.split("_t")[-1]
+        # Given a pad, stage 1 may leave that many trailing columns of its uninitialized
+        # output unwritten, so it gets only the columns its stage 2 skips: the Opus stage
+        # 2 reads the unpadded width, the v1 FlyDSL one skips whole 128-column blocks of
+        # the last K tile it runs with (resolve_flydsl_stage2_tile_k), CK-Tile whole
+        # 128-column blocks, and the v2 layout, CK, bf16-activation v1 FlyDSL
+        # (a16w-mix) and biased v1 FlyDSL (_get_padding_for_flydsl) ones read every
+        # column. Stage 1 computes the others: zero from w1's zero padding, times w2's
+        # zero padding. For the v2 layout this stands until its stage 2 skips the
+        # padding (#7917).
+        if is_opus2:
+            stage1_inter_dim_pad = intermediate_pad
+        elif is_flydsl2 and not is_flydsl2_layout:
+            flydsl_moe_kernels = _get_flydsl_moe_kernels()
+            params2 = flydsl_moe_kernels.get_flydsl_kernel_params(kernelName2)
+            if params2 is None:
+                raise ValueError(f"Invalid FlyDSL GEMM2 kernel name: {kernelName2}")
+            if params2["a_dtype"] == "bf16" or has_stage2_bias:
+                stage1_inter_dim_pad = 0
+            else:
+                tile_k2 = flydsl_moe_kernels.resolve_flydsl_stage2_tile_k(
+                    inter_dim, params2["tile_k"]
+                )
+                stage1_inter_dim_pad = min(tile_k2, intermediate_pad // 128 * 128)
+        elif is_cktile2:
+            stage1_inter_dim_pad = intermediate_pad // 128 * 128
+        else:
+            stage1_inter_dim_pad = 0
         if is_opus1:
             stage1_func = functools.partial(
                 _opus_a8w4_stage1_wrapper,
                 kernelName=kernelName1,
                 activation=activation,
                 block_m=block_m,
-                inter_dim_pad=intermediate_pad,
+                inter_dim_pad=stage1_inter_dim_pad,
             )
         elif is_flydsl1:
             stage1_func = functools.partial(
                 _flydsl_stage1_wrapper,
                 kernelName=kernelName1,
                 activation=activation,
-                inter_dim_pad=intermediate_pad,
+                inter_dim_pad=stage1_inter_dim_pad,
                 model_dim_pad=hidden_pad,
             )
         else:
@@ -5397,7 +5467,8 @@ get_2stage_cfgs.cache_clear = _clear_dispatch_caches
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic in
-# aiter/moev2/execute/executor.py (run_two_stage). Mirror changes there or coordinate
+# its segments (`execute`: aiter/moev2/segments/stage.py, sort.py, quant.py and each
+# stage family's `stage1_args` / `stage2_args`). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
 def fused_moe_2stages(
@@ -5465,6 +5536,11 @@ def fused_moe_2stages(
             if output is not None
             else torch.empty((token_num, model_dim), dtype=dtype, device=device)
         )
+    if token_num == 0:
+        # No tokens to route -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below.
+        return moe_out
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     config_situ_beta, config_situ_linear_beta, normalized_swiglu_limit = (
         _normalize_mxfp4_activation_params(activation, beta, linear_beta, swiglu_limit)
@@ -5527,6 +5603,19 @@ def fused_moe_2stages(
             # Main's fused prequant already writes the E8M0 scale layout consumed by
             # replacement GEMM1 on the default Opus auxiliary path.
             metadata = replace(metadata, prequant=True)
+    if metadata.run_1stage:
+        # A run_1stage metadata.stage1 is a complete single-call kernel (e.g.
+        # fused_moe_1stage), not stage 1 of a pipeline: it takes different
+        # arguments, may need the raw top-k routing instead of host-sorted ids
+        # (FLAT asm modes), and returns the final output. Only
+        # _fused_moe_impl knows how to sort for and dispatch it, so refuse
+        # here rather than crash on an argument mismatch or feed stage2 a
+        # finished result. Reachable when a direct caller's shape resolves to
+        # a 1-stage config, through _metadata_transform, or through _metadata.
+        raise NotImplementedError(
+            "fused_moe_2stages cannot run a 1-stage MoE kernel "
+            "(metadata.run_1stage=True); call fused_moe / _fused_moe_impl instead."
+        )
     # gfx942 a8w4 (fp8 A x mxfp4 W, `_g942` stage-1 names): stage 1 is
     # compile_gemm1_a8w4_gfx942 (moe_2stage_a16wmix), which also returns its own
     # sorted bf16 intermediate, consumed by the a16w4 stage 2 as is -- no out buffer,
@@ -5711,7 +5800,7 @@ def fused_moe_2stages(
     need_bias_support = _needs_swiglu_bias_support(dtype, quant_type)
     stage1_func = getattr(metadata.stage1, "func", metadata.stage1)
     stage2_func = getattr(metadata.stage2, "func", metadata.stage2)
-    if not metadata.run_1stage and need_bias_support:
+    if need_bias_support:
         if metadata.has_bias:
             extra_stage1_args["bias1"] = _normalize_bias_for_kernel(bias1)
             if stage1_func in (_flydsl_stage1_wrapper, cktile_moe_stage1):

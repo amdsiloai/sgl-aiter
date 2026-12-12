@@ -9,7 +9,8 @@ One public entry per KV layout: the name carries the layout (the model version t
 introduced it) and the tensors' dtypes carry the precision, so a new precision of a
 layout is a new dtype case, not a new entry.
 
-* :func:`mla_sparse_prefill`     -- unscaled rows (bf16): opus.
+* :func:`mla_sparse_prefill`     -- unscaled rows (bf16): triton on gfx950 for sink-free
+  calls with H == 32, one source and at least 512 query rows, else opus.
 * :func:`mla_sparse_prefill_v4`  -- v4: NoPE with its E8M0 scales in the row, plus bf16
   RoPE (NoPE fp8): asm on gfx1250 with H == 128 (opus if it declines), else opus.
 * :func:`mla_sparse_prefill_v41` -- v4.1: rows with separate ``[*, 16]`` E8M0 scales
@@ -22,6 +23,7 @@ a bad argument raises ValueError.
 """
 
 import functools
+import importlib
 import math
 import struct
 from numbers import Real
@@ -737,6 +739,124 @@ def _opus_sparse_prefill_v41(
 
 
 # ---------------------------------------------------------------------------
+# triton (gfx950)
+# ---------------------------------------------------------------------------
+
+# backend=None takes the single-pass kernel where it beat opus on MI355X: H=32
+# from 512 query rows. With fewer rows it runs one program per row and 32 heads,
+# while opus splits each row's keys; at H=64 opus is faster.
+_TRITON_DEFAULT_HEADS = (32,)
+_TRITON_MIN_ROWS = 512
+
+
+@functools.cache
+def _pa_prefill_sparse_module():
+    """pa_prefill_sparse's module, or the ImportError that kept it from loading
+    (its gluon kernels need a Triton with gluon), logged once."""
+    try:
+        return importlib.import_module(
+            ".triton.attention.pa_prefill_sparse", __package__
+        )
+    except ImportError as e:
+        logger.info(f"mla_sparse_prefill: the triton backend is unavailable: {e}")
+        return e
+
+
+def _triton_unsupported(
+    q, unified_kv, kv_indices_extend, softmax_scale, out, num_kv_splits
+):
+    """Why the triton backend cannot serve the call, or None: its own contract,
+    then what pa_prefill_sparse's single-pass kernel serves."""
+    gfx = get_gfx_runtime()
+    if gfx != "gfx950":
+        return f"serves gfx950 only, got {gfx}"
+    if kv_indices_extend.numel():
+        return "reads unified_kv only: kv_indices_extend must be empty"
+    if num_kv_splits not in (None, 1):
+        return "has no split-K"
+    if out is not None and (
+        out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous()
+    ):
+        return "needs out None or contiguous with q's shape and dtype"
+    pa = _pa_prefill_sparse_module()
+    if isinstance(pa, ImportError):
+        return f"cannot import pa_prefill_sparse: {pa}"
+    return pa._single_pass_unsupported(
+        q, unified_kv, has_invalid=False, softmax_scale=softmax_scale
+    )
+
+
+def get_mla_sparse_prefill_backend(
+    q: torch.Tensor,
+    unified_kv: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    *,
+    out: torch.Tensor | None = None,
+    num_kv_splits: int | None = None,
+) -> str:
+    """The native backend :func:`mla_sparse_prefill` runs with ``backend=None``
+    for these arguments: ``"triton"`` or ``"opus"``.
+
+    The arguments are the call's. ``"triton"`` for a call the triton backend
+    serves with H = 32, without a sink and with at least 512 query rows, else
+    ``"opus"``; ``backend="opus"`` keeps opus for any call. It reads the
+    device, shapes, dtypes and strides only; nothing is launched or read back.
+    Enabled plugin providers, which are tried before the native backend
+    without ``out``, are not covered.
+    """
+    if (
+        attn_sink is None
+        and q.size(1) in _TRITON_DEFAULT_HEADS
+        and q.size(0) >= _TRITON_MIN_ROWS
+        and _triton_unsupported(
+            q, unified_kv, kv_indices_extend, softmax_scale, out, num_kv_splits
+        )
+        is None
+    ):
+        return "triton"
+    return "opus"
+
+
+@functools.cache
+def _log_triton() -> None:
+    logger.info("mla_sparse_prefill: using the triton backend (pa_prefill_sparse)")
+
+
+def _triton_sparse_prefill(
+    q,
+    unified_kv,
+    kv_indices_prefix,
+    kv_indptr_prefix,
+    kv_indices_extend,
+    attn_sink,
+    softmax_scale,
+    out,
+    num_kv_splits,
+):
+    reason = _triton_unsupported(
+        q, unified_kv, kv_indices_extend, softmax_scale, out, num_kv_splits
+    )
+    if reason is not None:
+        raise RuntimeError(f"the triton backend {reason}")
+    _log_triton()
+    return _pa_prefill_sparse_module().pa_prefill_sparse(
+        q,
+        unified_kv,
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        None,
+        None,
+        None,
+        attn_sink,
+        softmax_scale,
+        has_invalid=False,
+        out=out,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public entries
 # ---------------------------------------------------------------------------
 
@@ -767,9 +887,10 @@ def _mla_sparse_prefill_fake(
 
 # Routed here rather than on either public spelling or on a backend binding.
 # `mla_sparse_prefill` and `pa_sparse_prefill_opus` are two public names for one
-# op and both call this directly, so this is where the op begins. Routing a
-# spelling instead would cover only the callers who happen to use that one, and
-# routing `_opus_sparse_prefill` would name a backend in the contract.
+# op: the second reaches this through `_mla_sparse_prefill_routed`, and the first
+# dispatches the same contract with a native fallback that picks triton or this.
+# Routing a spelling instead would cover only the callers who happen to use that
+# one, and routing `_opus_sparse_prefill` would name a backend in the contract.
 #
 # `backend=` stays ABOVE this layer on purpose. It selects which implementation
 # AITER would run natively, which is a question the dispatcher answers before
@@ -967,13 +1088,75 @@ def mla_sparse_prefill(
       num_kv_splits:     split each token's keys over this many workgroups and
         fold them in a second launch: 1 to 32. ``None`` picks it from the
         token, head and key counts.
-      backend:           ``"opus"`` or ``None``.
+      backend:           ``"opus"``, ``"triton"`` or ``None``. ``"triton"`` is
+        :func:`aiter.ops.triton.attention.pa_prefill_sparse.pa_prefill_sparse`
+        on gfx950: bf16, H = 32 or 64, a 2-D ``unified_kv``, unit inner strides
+        on ``q`` and ``unified_kv``, an empty ``kv_indices_extend``, a
+        ``softmax_scale`` of at least 0, no split-K and ``out`` ``None`` or
+        contiguous; other calls raise RuntimeError.
+        ``None`` takes it for such calls with H = 32, without a sink and with at
+        least 512 query rows, else opus, which it also takes where
+        ``pa_prefill_sparse`` cannot be imported;
+        :func:`get_mla_sparse_prefill_backend` tells which. Without ``out``,
+        enabled plugins are tried first and do not receive this native pin.
 
     Returns:
       ``out``.
     """
-    _check_backend("mla_sparse_prefill", backend, ("opus",))
-    return _mla_sparse_prefill_routed(
+    _check_backend("mla_sparse_prefill", backend, ("opus", "triton"))
+
+    def native_fallback(
+        q_,
+        unified_kv_,
+        kv_indices_prefix_,
+        kv_indptr_prefix_,
+        kv_,
+        kv_indices_extend_,
+        kv_indptr_extend_,
+        attn_sink_,
+        softmax_scale_,
+        out_=None,
+        num_kv_splits_=None,
+    ):
+        if backend == "triton" or (
+            backend is None
+            and get_mla_sparse_prefill_backend(
+                q_,
+                unified_kv_,
+                kv_indices_extend_,
+                attn_sink_,
+                softmax_scale_,
+                out=out_,
+                num_kv_splits=num_kv_splits_,
+            )
+            == "triton"
+        ):
+            return _triton_sparse_prefill(
+                q_,
+                unified_kv_,
+                kv_indices_prefix_,
+                kv_indptr_prefix_,
+                kv_indices_extend_,
+                attn_sink_,
+                softmax_scale_,
+                out_,
+                num_kv_splits_,
+            )
+        return _mla_sparse_prefill_native(
+            q_,
+            unified_kv_,
+            kv_indices_prefix_,
+            kv_indptr_prefix_,
+            kv_,
+            kv_indices_extend_,
+            kv_indptr_extend_,
+            attn_sink_,
+            softmax_scale_,
+            out_,
+            num_kv_splits_,
+        )
+
+    args = (
         q,
         unified_kv,
         kv_indices_prefix,
@@ -983,8 +1166,24 @@ def mla_sparse_prefill(
         kv_indptr_extend,
         attn_sink,
         softmax_scale,
-        out,
-        num_kv_splits,
+    )
+    # A caller's `out` bypasses routing, as in _mla_sparse_prefill_routed: the
+    # v2 contract carries no output buffer.
+    if out is not None:
+        return native_fallback(*args, out, num_kv_splits)
+
+    def contract_fallback(*contract_args):
+        *inputs, num_kv_splits_ = contract_args
+        return native_fallback(*inputs, None, num_kv_splits_)
+
+    operation = _mla_sparse_prefill_contract.__aiter_plugin_op__
+    registered = _plugin._routed_ops[operation.name]
+    return _plugin._dispatch(
+        operation,
+        registered.canonicalize,
+        contract_fallback,
+        (*args, num_kv_splits),
+        {},
     )
 
 
@@ -1023,10 +1222,7 @@ def _v4_auto_tries_asm(
     )
 
 
-# Routed below the backend pin, as `mla_sparse_prefill_v41` is. The native body
-# keeps the default choice between asm and opus.
-@_route(op="mla_sparse_prefill_v4", version=1)
-def _mla_sparse_prefill_v4_routed(
+def _mla_sparse_prefill_v4_native(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
     unified_kv_nope: torch.Tensor,
@@ -1039,16 +1235,14 @@ def _mla_sparse_prefill_v4_routed(
     kv_indptr_extend: torch.Tensor,
     attn_sink: torch.Tensor | None,
     softmax_scale: float,
-    out: torch.Tensor | None = None,
-    num_kv_splits: int | None = None,
+    out: torch.Tensor | None,
+    num_kv_splits: int | None,
 ) -> torch.Tensor:
-    """MLA v4 sparse prefill, below the backend pin.
+    """MLA v4 sparse prefill, below the backend pin and the routing dispatch.
 
     Shapes and meanings are those of :func:`mla_sparse_prefill_v4`, minus its
-    ``backend`` argument. The second argument is ``q_rope``, the bf16 RoPE
-    part of the query: ``mla_sparse_prefill_v41`` has the same arity, and its
-    second argument is ``q_scale``. ``out`` is written in place when given and
-    returned either way, so a provider returns what it wrote.
+    ``backend`` argument. ``out`` is written in place when given and returned
+    either way, so a caller that supplies it gets back the same tensor.
     """
     args = (
         q_nope,
@@ -1071,6 +1265,95 @@ def _mla_sparse_prefill_v4_routed(
         except RuntimeError as e:  # asm is stricter about dtypes and shapes than opus
             _warn_asm_fallback(str(e))
     return _opus_sparse_prefill_v4(*args, num_kv_splits)
+
+
+def _mla_sparse_prefill_v4_contract_fake(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    unified_kv_nope: torch.Tensor,
+    unified_kv_rope: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv_nope: torch.Tensor,
+    kv_rope: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    num_kv_splits: int | None = None,
+) -> torch.Tensor:
+    """The tensor the routed contract returns, shaped but not filled.
+
+    Allocating rather than handing back an argument is the whole reason v2
+    carries no output buffer: see :func:`_mla_sparse_prefill_v4_routed`.
+    """
+    t, h, _ = q_nope.shape
+    return torch.empty((t, h, 512), dtype=torch.bfloat16, device=q_nope.device)
+
+
+# Routed below the backend pin, as `mla_sparse_prefill_v41` is. The native body
+# keeps the default choice between asm and opus.
+#
+# Version 2: v1 carried the ``out=`` buffer at this layer, which is why it had
+# no ``fake=`` -- a fake that allocates leaves a caller's named buffer
+# UNWRITTEN while still returning the right value, and a fake that hands the
+# argument back only works by asserting an aliasing the schema denies (see
+# `fused_dual_rmsnorm_mxfp8_quant` in
+# `aiter/ops/triton/quant/fused_mxfp8_quant.py`). v2 drops the buffer instead
+# of picking a side of that contradiction. Removing an OPTIONAL output buffer
+# does not change what a v1 provider is asked to do -- it never saw ``out``
+# at this layer either, since the dispatcher always offered it ``out=None``
+# here -- so v1 stays acceptable.
+@_route(
+    op="mla_sparse_prefill_v4",
+    version=2,
+    supersedes={1: "removing an optional out= buffer changes no provider's contract"},
+    fake=_mla_sparse_prefill_v4_contract_fake,
+    mutates_args=[],
+)
+def _mla_sparse_prefill_v4_routed(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    unified_kv_nope: torch.Tensor,
+    unified_kv_rope: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv_nope: torch.Tensor,
+    kv_rope: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    num_kv_splits: int | None = None,
+) -> torch.Tensor:
+    """MLA v4 sparse prefill, below the backend pin -- the routed contract.
+
+    Shapes and meanings are those of :func:`mla_sparse_prefill_v4`, minus its
+    ``backend`` argument and its ``out=`` buffer. The second argument is
+    ``q_rope``, the bf16 RoPE part of the query: ``mla_sparse_prefill_v41``
+    has the same arity, and its second argument is ``q_scale``.
+
+    Returns a newly allocated ``[T, H, 512]`` bf16 tensor. It writes through
+    none of its arguments: a provider serving this contract must allocate its
+    result too, and a caller that wants the result in a buffer it owns passes
+    ``out=`` to :func:`mla_sparse_prefill_v4`, which does not route.
+    """
+    return _mla_sparse_prefill_v4_native(
+        q_nope,
+        q_rope,
+        unified_kv_nope,
+        unified_kv_rope,
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        kv_nope,
+        kv_rope,
+        kv_indices_extend,
+        kv_indptr_extend,
+        attn_sink,
+        softmax_scale,
+        None,
+        num_kv_splits,
+    )
 
 
 @torch_compile_guard(mutates_args=["out"], gen_fake=_mla_sparse_prefill_v4_fake)
@@ -1111,6 +1394,9 @@ def mla_sparse_prefill_v4(
         for no sink (opus; ``None`` makes the default backend opus).
       softmax_scale:     float scalar applied to the QK^T scores.
       out:               Optional ``[T, H, 512]`` bf16 output; allocated if ``None``.
+        Naming it bypasses routing: the registered contract carries no output
+        buffer (see :func:`_mla_sparse_prefill_v4_routed`), so a provider is
+        only offered the allocating form.
       num_kv_splits:     as in :func:`mla_sparse_prefill` (opus only).
       backend:           ``"asm"``, ``"opus"`` or ``None``. Enabled plugins are
         tried first only with ``None``; they do not receive this native pin.
@@ -1135,7 +1421,23 @@ def mla_sparse_prefill_v4(
         out,
     )
     if backend is None:
-        return _mla_sparse_prefill_v4_routed(*args, num_kv_splits)
+        if out is None:
+            return _mla_sparse_prefill_v4_routed(
+                q_nope,
+                q_rope,
+                unified_kv_nope,
+                unified_kv_rope,
+                kv_indices_prefix,
+                kv_indptr_prefix,
+                kv_nope,
+                kv_rope,
+                kv_indices_extend,
+                kv_indptr_extend,
+                attn_sink,
+                softmax_scale,
+                num_kv_splits,
+            )
+        return _mla_sparse_prefill_v4_native(*args, num_kv_splits)
     if backend == "asm":
         if num_kv_splits not in (None, 1):
             raise RuntimeError("the asm backend has no split-K")
@@ -1436,6 +1738,7 @@ def mla_sparse_prefill_v41(
 
 __all__ = [
     "_asm_sparse_prefill_v41",
+    "get_mla_sparse_prefill_backend",
     "get_mla_sparse_prefill_v41_backend",
     "mla_sparse_prefill",
     "mla_sparse_prefill_fp8_asm",
