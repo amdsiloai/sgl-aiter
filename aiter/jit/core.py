@@ -168,6 +168,12 @@ AITER_CONFIG_FMOE_SWIGLU_LIMIT = os.getenv(
     f"{AITER_ROOT_DIR}/aiter/configs/tuned_swiglu_limit_fmoe.csv",
 )
 
+# Tuned families whose lookups read rows by their exact _tag (read_table's `tag`
+# in aiter/moev2/dispatch/tuned.py): fused_moe reads the swiglu_limit table for
+# `swiglu_limit=N` and for `swiglu_limit=N;flydsl_fallback` only. The duplicate-
+# shape check keys these families on the raw _tag.
+_TAG_SELECTED_FAMILIES = frozenset({"tuned_swiglu_limit_fmoe"})
+
 AITER_CONFIG_FMOE_STAGE2_FP8 = os.getenv(
     "AITER_CONFIG_FMOE_STAGE2_FP8",
     f"{AITER_ROOT_DIR}/aiter/configs/tuned_stage2_fp8_fmoe.csv",
@@ -589,11 +595,18 @@ class AITER_CONFIG:
         )
 
     def _raise_on_duplicate_shapes(
-        self, merge_df, source_pairs, merge_name: str, env_name: str | None = None
+        self,
+        merge_df,
+        source_pairs,
+        merge_name: str,
+        env_name: str | None = None,
+        power_rank: bool | None = None,
     ):
         """Reject duplicate shapes in `merge_df`, keyed on the columns of the
         family's *untuned* CSV. On collision, rewrite each source file keeping
         the best (lowest `us`) row per key and raise so the caller re-runs.
+        `power_rank`: rank by energy where a power tune wrote watts; None: only
+        under AITER_SELECT=power.
 
         `source_pairs` is [(path, df)] in the same row order as `merge_df`, so
         the write-back can map merged rows back to their originating file.
@@ -618,13 +631,17 @@ class AITER_CONFIG:
 
         # Numeric columns compare as numbers, so 256 and 256.0 are one shape.
         comparable = merge_df.apply(as_numbers)
-        if has_tag:
-            # Lookups skip flydsl_fallback rows and serve every other row
-            # whatever its _tag, keeping the first per shape, so as a key the
-            # tag separates only those two kinds of row. get_cfg_2stages
-            # compares the label exactly, so a padded "flydsl_fallback " is a
-            # live row there and here.
+        # The key as it is compared, for the messages below.
+        shown_keys = list(dedup_keys)
+        if has_tag and merge_name not in _TAG_SELECTED_FAMILIES:
+            # read_table without a tag skips the rows tagged flydsl_fallback
+            # and serves every other row whatever its _tag, keeping the first
+            # per shape; the read for replaced rows takes only flydsl_fallback.
+            # So as a key the tag separates only those two kinds of row. Both
+            # reads compare the label exactly, so a padded "flydsl_fallback "
+            # is a live row there and here.
             comparable["_tag"] = merge_df["_tag"].astype(str).eq("flydsl_fallback")
+            shown_keys[shown_keys.index("_tag")] = "_tag (fallback or live)"
         duplicated_mask = comparable.duplicated(subset=dedup_keys, keep=False)
         if not duplicated_mask.any():
             return
@@ -633,7 +650,7 @@ class AITER_CONFIG:
         dup_rows = merge_df[duplicated_mask].sort_values(dedup_keys)
         dup_header = (
             f"Found {dup_count} duplicate shape entries during merge of "
-            f"'{merge_name}' (dedup key: {dedup_keys}).\n"
+            f"'{merge_name}' (dedup key: {shown_keys}).\n"
         )
         env_hint = (
             f"To use only specific tables, set {env_name or 'the matching AITER_CONFIG_* env var'} "
@@ -650,9 +667,9 @@ class AITER_CONFIG:
             from aiter.utility.power_configs import power_merge_conflict
 
             # Group on the keys as the check above compared them: numeric cells
-            # as numbers, the tag as fallback or live. Rows it took for one
-            # shape must not fall into separate groups on 256 against 256.0 or
-            # on a label.
+            # as numbers, the tag as fallback or live where it was so compared.
+            # Rows it took for one shape must not fall into separate groups on
+            # 256 against 256.0 or on a label.
             conflict = power_merge_conflict(
                 dup_rows.assign(**{key: comparable[key] for key in dedup_keys}),
                 dedup_keys,
@@ -682,7 +699,9 @@ class AITER_CONFIG:
         # column textual in `comparable`, where "10.5" sorts before "9.5", so
         # coerce the ranking columns alone.
         ranked = comparable.assign(us=pd.to_numeric(merge_df["us"], errors="coerce"))
-        power_rank = _runtime_power_selection() and (
+        if power_rank is None:
+            power_rank = _runtime_power_selection()
+        power_rank = power_rank and (
             "watts" in merge_df.columns or "tflops_per_w" in merge_df.columns
         )
         if power_rank:
@@ -2443,6 +2462,7 @@ def compile_ops(
     gen_fake: Callable[..., Any] | None = None,
     ffi_type: str = "pybind",
     develop: bool = False,
+    mutates_args: list[str] | str = "unknown",
 ):
     def decorator(func):
         loadName = fc_name if fc_name is not None else func.__name__
@@ -2454,7 +2474,9 @@ def compile_ops(
             def ctypes_wrapper(*args, **kwargs):
                 return ctypes_caller(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", calling_func_=func)
+            @torch_compile_guard(
+                device="cuda", calling_func_=func, mutates_args=mutates_args
+            )
             def ctypes_custom_wrapper(*args, **kwargs):
                 return ctypes_wrapper(*args, **kwargs)
 
@@ -2751,7 +2773,12 @@ def compile_ops(
                     module._set_current_hip_stream(raw_stream(current_device()))
                 return op(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", gen_fake=gen_fake, calling_func_=func)
+            @torch_compile_guard(
+                device="cuda",
+                gen_fake=gen_fake,
+                calling_func_=func,
+                mutates_args=mutates_args,
+            )
             def custom_wrapper(*args, **kwargs):
                 return wrapper(*args, **kwargs)
 

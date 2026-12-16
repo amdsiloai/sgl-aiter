@@ -8,7 +8,7 @@ from types import ModuleType
 
 # Before FlyDSL and any kernel is imported: what each source held when this
 # process imported it, for the AOT cache to build an entry from it.
-from .source_snapshot import install as _record_sources
+from aiter.aot.flydsl.source_snapshot import install as _record_sources
 
 _record_sources()
 
@@ -280,6 +280,18 @@ _LAZY_IMPORTS = {
         ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "BM256_FROM_TOKENS",
     ),
+    "flydsl_sparse_mla_decode_fp8ds": (
+        ".sparse_mla_decode",
+        "flydsl_sparse_mla_decode_fp8ds",
+    ),
+    "flydsl_sparse_mla_decode_fp8ds_supported": (
+        ".sparse_mla_decode",
+        "flydsl_sparse_mla_decode_fp8ds_supported",
+    ),
+    "flydsl_sparse_mla_decode_fp8ds_warmup": (
+        ".sparse_mla_decode",
+        "flydsl_sparse_mla_decode_fp8ds_warmup",
+    ),
     "sparse_pa_nvfp4_decode": (
         ".kernels.sparse_pa_nvfp4_decode",
         "sparse_pa_nvfp4_decode",
@@ -349,6 +361,9 @@ __all__ = [
     "flydsl_qk_norm_rope_quant",
     "flydsl_rot_quant",
     "flydsl_rot_quant_moe_sort",
+    "flydsl_sparse_mla_decode_fp8ds",
+    "flydsl_sparse_mla_decode_fp8ds_supported",
+    "flydsl_sparse_mla_decode_fp8ds_warmup",
     "gather_kv_b_proj_flydsl",
     "gather_kv_b_proj_flydsl_fp8_supported",
     "gather_kv_b_proj_flydsl_supported",
@@ -385,8 +400,14 @@ __all__ = [
     "sparse_pa_nvfp4_prefill",
 ]
 
-_fused_moe_impl_path = "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl"
-register_fused_moe_impl("flydsl_gfx942", _fused_moe_impl_path)
+register_fused_moe_impl(
+    "flydsl_gfx942",
+    "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl",
+)
+register_fused_moe_impl(
+    "flydsl_gfx942_fp8_blockscale",
+    "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942:run_flydsl_moe_fp8_blockscale_gfx942_impl",
+)
 
 
 def __getattr__(name: str):

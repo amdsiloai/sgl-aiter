@@ -188,10 +188,11 @@ def _sparse_prefill_args(tokens=2, heads=1, dim=512):
 def test_sparse_prefill_serves_through_either_public_spelling(monkeypatch):
     """`mla_sparse_prefill` and `pa_sparse_prefill_opus` are one op.
 
-    They take the same arguments and reach the same routed op; the second
-    name differs only by pinning the native backend to opus. Routing their
-    convergence point is what makes a provider reach the callers who use the
-    backend-named spelling -- which, on the DSV4.1 prefill path, is all of them.
+    They take the same arguments and forward them unchanged to the same
+    implementation; the second name differs only by pinning the backend the
+    first one would have chosen anyway. Routing their convergence point is
+    what makes a provider reach the callers who use the backend-named
+    spelling -- which, on the DSV4.1 prefill path, is all of them.
     """
 
     from aiter.ops.mla_sparse_prefill import mla_sparse_prefill
@@ -214,16 +215,13 @@ def test_sparse_prefill_serves_through_either_public_spelling(monkeypatch):
     assert provider.select_calls == 2
 
 
-@pytest.mark.parametrize("backend", ["opus", "triton"])
-def test_the_backend_pin_is_not_part_of_the_sparse_prefill_contract(
-    monkeypatch, backend
-):
+def test_the_backend_pin_is_not_part_of_the_sparse_prefill_contract(monkeypatch):
     """`backend=` is answered above the routed layer, so it never reaches a provider.
 
     A provider serving this contract has one kernel, not a choice of AITER's;
     being handed a pin it cannot satisfy would leave it declining every call
-    from the spelling that pins. The pin selects only the native fallback,
-    which runs when no provider serves the call.
+    from the spelling that pins. The dispatcher settles the native backend
+    first and the op begins below that.
     """
 
     from aiter.ops.mla_sparse_prefill import mla_sparse_prefill
@@ -236,7 +234,7 @@ def test_the_backend_pin_is_not_part_of_the_sparse_prefill_contract(
         plugin, "_entry_points", lambda: (_EntryPoint("aklr", provider),)
     )
 
-    result = mla_sparse_prefill(**_sparse_prefill_args(), backend=backend)
+    result = mla_sparse_prefill(**_sparse_prefill_args(), backend="opus")
 
     assert plugin.last_decision().route == "provider"
     assert torch.equal(result, served)
@@ -924,7 +922,11 @@ def test_measured_selection_follows_real_timings(monkeypatch):
     )
     winner.op_versions = {"rmsnorm": {2}}
 
-    plugin.configure(enable=("loser", "winner"), source="test")
+    plugin.configure(
+        enable=("loser", "winner"),
+        source="test",
+        selection_policy="reported_latency",
+    )
     monkeypatch.setattr(
         plugin,
         "_entry_points",
@@ -966,7 +968,11 @@ def test_a_reporting_provider_that_lost_leaves_the_call_native(monkeypatch):
         _reporting("loser", _torch_rmsnorm, torch_us, native_us, "aiter native"),
     )
     loser.op_versions = {"rmsnorm": {2}}
-    plugin.configure(enable=("loser",), source="test")
+    plugin.configure(
+        enable=("loser",),
+        source="test",
+        selection_policy="reported_latency",
+    )
     monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("l", loser),))
 
     small = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
@@ -995,7 +1001,11 @@ def test_a_comparison_made_at_capture_is_the_one_every_replay_runs(monkeypatch):
     )
     faster.op_versions = {"rmsnorm": {2}}
 
-    plugin.configure(enable=("slower", "faster"), source="test")
+    plugin.configure(
+        enable=("slower", "faster"),
+        source="test",
+        selection_policy="reported_latency",
+    )
     monkeypatch.setattr(
         plugin,
         "_entry_points",
