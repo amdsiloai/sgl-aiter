@@ -155,7 +155,7 @@ def requires_flydsl_stage2_global_a(a: torch.Tensor) -> bool:
     return a.numel() * a.element_size() >= (1 << 32)
 
 
-def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
+def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int, warn: bool = True) -> int:
     """Return a ``tile_k`` that divides ``inter_dim``, preferring the caller value.
 
     For non-256-aligned ``inter_dim`` (e.g. DSV4 ``inter=640``) the stage2 K axis
@@ -164,6 +164,7 @@ def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
     default but logs a one-time warning, because it means ``tile_k=256`` is NOT
     tunable for such shapes: a tuned config that names a 256 kernel here actually
     runs 128. Tuners should not offer 256 candidates for non-256 ``inter_dim``.
+    Dispatch passes ``warn=False``: it only predicts the tile, and the launch warns.
     """
     inter_dim = int(inter_dim)
     tile_k = int(tile_k)
@@ -171,7 +172,8 @@ def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
         return tile_k
     auto = pick_flydsl_stage2_tile_k(inter_dim)
     if inter_dim % auto == 0:
-        _warn_tile_override("tile_k", inter_dim, tile_k, auto)
+        if warn:
+            _warn_tile_override("tile_k", inter_dim, tile_k, auto)
         return auto
     return tile_k
 
@@ -1680,26 +1682,33 @@ def _get_compiled_silu_fused(
     gui_layout: bool = False,
     act: str = "silu",
     enable_bias: bool = False,
+    in_dtype: str = "bf16",
 ):
     """Compile and cache the fused gate activation + quant + scale-sort kernel."""
     from aiter.ops.flydsl.kernels.silu_and_mul_fq import build_silu_and_mul_fq_module
 
-    return build_silu_and_mul_fq_module(
-        inter_dim,
-        topk,
-        quant_mode,
-        gui_layout,
-        act=act,
-        enable_bias=enable_bias,
+    return build_silu_and_mul_fq_module.lazy(
+        int(inter_dim),
+        int(topk),
+        str(quant_mode),
+        bool(gui_layout),
+        act=str(act),
+        enable_bias=bool(enable_bias),
+        in_dtype=str(in_dtype),
     )
 
 
 @functools.cache
-def _get_compiled_swiglu(inter_dim: int):
+def _get_compiled_swiglu(inter_dim: int, in_dtype: str = "bf16"):
     """Compile and cache the fused swiglu_and_mul kernel (interleaved input)."""
     from aiter.ops.flydsl.kernels.swiglu_and_mul import build_swiglu_and_mul_module
 
-    return build_swiglu_and_mul_module(inter_dim)
+    return build_swiglu_and_mul_module.lazy(int(inter_dim), str(in_dtype))
+
+
+def _interleaved_in_dtype(input: torch.Tensor) -> str:
+    # An fp32 input is the split-K workspace; any other input is read as bf16.
+    return "f32" if input.dtype == torch.float32 else "bf16"
 
 
 def flydsl_swiglu_and_mul_interleaved(
@@ -1708,12 +1717,12 @@ def flydsl_swiglu_and_mul_interleaved(
 ) -> None:
     """Fused swiglu activation for interleaved (gate/up block-interleaved) layout.
 
-    input: (rows, inter_dim*2) bf16, interleaved layout.
-    out:   (rows, inter_dim) bf16.
+    input: (rows, inter_dim*2) bf16 or fp32, interleaved layout.
+    out:   (rows, inter_dim) bf16, rounded once from the fp32 activation.
     """
     inter_dim = out.shape[-1]
     num_rows = input.shape[0]
-    _swiglu_fn = _get_compiled_swiglu(inter_dim)
+    _swiglu_fn = _get_compiled_swiglu(inter_dim, _interleaved_in_dtype(input))
     _run_compiled(
         _swiglu_fn,
         (
@@ -1737,8 +1746,8 @@ def flydsl_silu_and_mul_interleaved(
 ) -> None:
     """Fused silu activation for interleaved (gate/up block-interleaved) layout.
 
-    input: (rows, inter_dim*2) bf16, interleaved layout.
-    out:   (rows, inter_dim) bf16.
+    input: (rows, inter_dim*2) bf16 or fp32, interleaved layout.
+    out:   (rows, inter_dim) bf16, rounded once from the fp32 activation.
     """
     inter_dim = out.shape[-1]
     num_sorted_rows = sorted_token_ids.shape[0]
@@ -1748,6 +1757,7 @@ def flydsl_silu_and_mul_interleaved(
         quant_mode=quant_mode,
         gui_layout=gui_layout,
         act="silu",
+        in_dtype=_interleaved_in_dtype(input),
     )
     empty_scale = torch.empty(0, dtype=torch.uint8, device=out.device)
     empty_i32 = torch.empty(0, dtype=torch.int32, device=out.device)

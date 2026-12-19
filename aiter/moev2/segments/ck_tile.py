@@ -42,15 +42,14 @@ from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
 from ..shapes import get_inter_dim
-from .base import Cap, DefaultKernels, Params, RowRejection
+from .base import FIXED_SWIGLU, Cap, DefaultKernels, Params, RowRejection, with_clamps
 from .defaults import default_ksplit, default_nt, tunable
 from .flydsl import (
     _can_reroute_mxfp4_to_flydsl,
-    _flydsl_mxfp4_layout_is_compatible,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
 )
-from .mxfp4 import A16W4_ARCHS, a16w4, mxfp4, mxfp8, swiglu_bias
+from .mxfp4 import A16W4_ARCHS, a16w4, flydsl_mxfp4_runs, mxfp4, mxfp8, swiglu_bias
 from .stage import Stage1, Stage2
 
 
@@ -134,11 +133,43 @@ def cktile_moe_stage1(
     # reduction. Non-split legacy A16W4 keeps CK-Tile's fused gate/up epilogue.
     workspace_rows = token_num * topk
     if needs_post_activation:
+        if post_activation_layout == "auto":
+            is_interleaved = (
+                hasattr(torch, "float4_e2m1fn_x2")
+                and w1.dtype == torch.float4_e2m1fn_x2
+            )
+        elif post_activation_layout == "interleaved":
+            is_interleaved = True
+        elif post_activation_layout == "standard":
+            is_interleaved = False
+        else:
+            raise ValueError(
+                f"Unsupported CK-Tile post activation layout: {post_activation_layout}"
+            )
+        if (
+            is_interleaved
+            and activation in (ActivationType.Silu, ActivationType.Swiglu)
+            and dtype != torch.bfloat16
+        ):
+            raise NotImplementedError(
+                f"CK-Tile MXFP4 stage1: the interleaved split-k {activation} "
+                f"post-activation writes BF16 only; got dtype={dtype}"
+            )
         # C++ picks the split-k kernel from this N-wide workspace, also when K
         # only allows k_batch == 1.
         k_batch = _cktile_gemm1_k_batch(model_dim, split_k, k_pad_zeros)
+        if k_batch > 1 and hidden_states.dtype != torch.bfloat16:
+            raise NotImplementedError(
+                f"CK-Tile MXFP4 stage1 sums k_batch={k_batch} split-K partials in an "
+                "FP32 workspace, which only the kernels for BF16 activations write; "
+                f"got {hidden_states.dtype} activations"
+            )
+        # The kernel atomically adds each split's partial, cast to the workspace
+        # dtype: a 16-bit workspace would round every partial and partial sum.
         tmp_out = torch.zeros(
-            (workspace_rows, w1.shape[1]), dtype=dtype, device=out.device
+            (workspace_rows, w1.shape[1]),
+            dtype=torch.float32 if k_batch > 1 else dtype,
+            device=out.device,
         )
     else:
         tmp_out = out
@@ -166,24 +197,14 @@ def cktile_moe_stage1(
 
     if needs_post_activation:
         valid_out = tmp_out[: token_num * topk, :]
-        if post_activation_layout == "auto":
-            is_interleaved = (
-                hasattr(torch, "float4_e2m1fn_x2")
-                and w1.dtype == torch.float4_e2m1fn_x2
-            )
-        elif post_activation_layout == "interleaved":
-            is_interleaved = True
-        elif post_activation_layout == "standard":
-            is_interleaved = False
-        else:
-            raise ValueError(
-                f"Unsupported CK-Tile post activation layout: {post_activation_layout}"
-            )
 
         if is_interleaved:
             if bias1 is not None:
                 raise ValueError("CK-Tile interleaved split-k bias is not supported")
             inter_dim = out.shape[-1]
+            # The FlyDSL interleaved activations read the workspace as it is (the
+            # FP32 sum of the splits when `k_batch > 1`) and round once, at their
+            # BF16 output.
             if activation == ActivationType.Swiglu:
                 from aiter.ops.flydsl.moe_kernels import (
                     flydsl_swiglu_and_mul_interleaved,
@@ -420,20 +441,11 @@ def flydsl_mxfp4(p) -> bool:
     (bf16 activations: `_is_a16w4`). Legacy also tests it with a tuned row whose kernels
     are neither FlyDSL nor Opus."""
     return flydsl_a16w4(p) or (
-        p.out_dtype in (dtypes.bf16, dtypes.fp16)
-        and p.quant_type == QuantType.per_1x32
+        flydsl_mxfp4_runs(p)
         and (
             p.activation.activation in (ActivationType.Swiglu, ActivationType.Situv2)
             or overrides.flydsl_force()
         )
-        and p.act_in.dtype in (dtypes.fp4x2, dtypes.fp8)
-        and p.w1.dtype in (dtypes.fp4x2, dtypes.fp8)
-        and _flydsl_mxfp4_layout_is_compatible(
-            p.act_in.dtype, p.gate_mode, p.layout.gate_up_interleave
-        )
-        and p.any_shuffled
-        and p.layout.g1u1
-        and "doweight_stage1" not in p.features
     )
 
 
@@ -645,7 +657,7 @@ class CktileGemm1(Stage1):
 
     @property
     def capabilities(self):
-        return cktile_caps()
+        return with_clamps(cktile_caps(), FIXED_SWIGLU)
 
     def stage1_args(self, run, activation):
         if run.stage1_func is not cktile_moe_stage1:
@@ -656,11 +668,6 @@ class CktileGemm1(Stage1):
             and run.metadata.has_bias
         ):
             args["topk_ids"] = run.values["sorted"].topk_ids
-        if activation.silu_limit is not None:
-            raise NotImplementedError(
-                f"CK-Tile MoE stage1 cannot apply swiglu_limit={run.c['swiglu_limit']!r}; "
-                "the selected kernel has no clamp."
-            )
         return args
 
     def owns(self, kernel) -> bool:
