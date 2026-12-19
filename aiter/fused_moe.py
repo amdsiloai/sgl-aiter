@@ -112,6 +112,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _STAGE2_SCRATCH,
     _a16w4_w1_layout_unsupported,
     _can_reroute_mxfp4_to_flydsl,
+    _drops_held_stage1,
     _empty_u8,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_route_output_nbytes,
@@ -128,6 +129,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _opus_stage1_inter_dim_pad,
     _stage1_inter_dim_pad,
     _stage2_honors_runtime_reduce_override,
+    _stage2_is_flydsl,
     _stage2_runtime_uses_route_reduce,
     _stage2_scratch,
     _stage2_uses_fp8_route_output,
@@ -5749,6 +5751,7 @@ get_2stage_cfgs.cache_clear = _clear_dispatch_caches
 # stage family's `stage1_args` / `stage2_args`). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
+@_drops_held_stage1
 def fused_moe_2stages(
     hidden_states,
     w1,  # [expert(local_expert:EP), inter_dim*2, dim] N,K
@@ -6142,6 +6145,10 @@ def fused_moe_2stages(
             )
     if stage1_func is _flydsl_stage1_wrapper and metadata.skip_inter_quant:
         extra_stage1_args["v2_output_layout"] = True
+    if stage1_func is _flydsl_stage1_wrapper and _stage2_is_flydsl(
+        metadata.stage2, _stage2_override is not None
+    ):
+        extra_stage1_args["stage2_is_flydsl"] = True
     if stage1_func is _flydsl_stage1_wrapper:
         extra_stage1_args["situ_beta"] = config_situ_beta
         extra_stage1_args["situ_linear_beta"] = config_situ_linear_beta
