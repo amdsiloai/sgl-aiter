@@ -22,6 +22,7 @@ from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_dtype_str,
     get_unified_attention_config,
+    head_split,
 )
 
 # gfx1250
@@ -680,6 +681,31 @@ def _gfx12_prefill_fill(params: _UAParams, prgms: int, block_q: int):
     )
 
 
+def _head_split(params: _UAParams):
+    # where the head-192 Q.K split is tuned; the kernels take the split from the config
+    return head_split(params, DEVICE_ARCH)
+
+
+_VERIFY_3D_MAX_Q = 16
+
+
+def _keep_3d_for_verify(params: _UAParams):
+    """Short multi-token queries (spec-decode verify) under the head-192 split keep
+    the 3D grid at any batch size.
+
+    The 2D grid gives every query block its own walk over the whole context, and its
+    attn_2d entry packs one query per block at 16 query heads per KV head, so a verify
+    of 8 tokens reads the context 8 times; the 3D attn_3d entry packs 4 per block.
+    Past the 4-programs-per-CU switch (about 114 sequences of 8 tokens) the 2D grid
+    measured 2.0-3.2x slower than 3D on MI355X, at 8K to 128K context.
+    """
+    return (
+        not params.all_decode
+        and params.max_seqlen_q <= _VERIFY_3D_MAX_Q
+        and _head_split(params) != (0, 0)
+    )
+
+
 def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     # if IS_DEVICE_ARCH_GFX12, use 3D for decode, and for short (spec-decode verify)
     # queries while their rows are too few to fill the 2D grid; 2D otherwise, unless
@@ -752,6 +778,8 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
 
     route = get_unified_attention_config("kv_split", params, backend=backend)
     max_seqlen_k_2d = route.get("USE_2D_MAX_SEQLEN_K", 512)
+    if params.max_seqlen_k > max_seqlen_k_2d and _keep_3d_for_verify(params):
+        return False
     gate_div = route.get("USE_2D_PRGM_GATE_DIV", 1)
     gate = params.target_num_prgms // gate_div
     if DEVICE_ARCH == "gfx1100" and "USE_2D_PRGM_GATE_DIV" not in route:

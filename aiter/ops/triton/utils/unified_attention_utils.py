@@ -352,6 +352,27 @@ def _extra_axes(op: str, params, backend: str) -> tuple:
     return (("KV", kv_rows),)
 
 
+def head_split(params, arch: str | None = None) -> tuple[int, int]:
+    """(128, 64) for a 192-wide QK head where the Triton Q.K split is tuned, else (0, 0).
+
+    The kernels take HEAD_SIZE_LO / HEAD_SIZE_HI from the config entries; this is
+    the predicate for where those head-192 split entries have been measured:
+    gfx950, BF16/FP16 query and KV cache, no sliding window, unshuffled KV cache.
+    """
+    if arch is None:
+        arch = arch_info.get_arch()
+    if (
+        arch != "gfx950"
+        or params.head_size != 192
+        or params.sliding_window > 0
+        or params.shuffled_kv_cache
+        or params.q_dtype not in (torch.bfloat16, torch.float16)
+        or params.kv_cache_dtype not in (torch.bfloat16, torch.float16)
+    ):
+        return 0, 0
+    return 128, 64
+
+
 def _programs_per_cu(params) -> int:
     return triton.next_power_of_2(triton.cdiv(params.num_2d_prgms, params.num_sms))
 
