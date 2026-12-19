@@ -14,7 +14,6 @@ error rather than allclose.
 """
 
 import contextlib
-import functools
 import importlib
 import inspect
 import math
@@ -32,10 +31,6 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.chunk_delta_attn_utils imp
 from aiter.ops.triton._triton_kernels.kimi_delta_attn.flash_kda import (
     FLASH_KDA_CHUNK,
     flash_kda_fwd,
-)
-from aiter.ops.triton._triton_kernels.kimi_delta_attn.utils import index as _index
-from aiter.ops.triton._triton_kernels.kimi_delta_attn.utils.index import (
-    prepare_chunk_indices,
 )
 from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 from op_tests.triton_tests.utils.kda_ref import chunk_kda_ref
@@ -298,6 +293,165 @@ def test_varlen_initial_state(state_v_first):
     o_fkda, ht_fkda = run_flash(*args, **kw)
     assert rel_err(o_fkda, o_ref) < 2e-2
     assert rel_err(ht_fkda, ht_ref) < 2e-2
+
+
+@pytest.mark.parametrize("flash", [True, False], ids=["flash_kda", "default"])
+def test_a_paged_state_cache_on_either_path(flash, monkeypatch):
+    """`state_cache` and `out` give the gathered-state result on FlashKDA and
+    on the default pipeline alike: a caller passes them without knowing which
+    path its arguments take."""
+    lens = [128, 100, 64]
+    cu_seqlens = torch.tensor(
+        [0] + list(torch.tensor(lens, device=device).cumsum(0)),
+        device=device,
+        dtype=torch.long,
+    )
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, sum(lens), 4)
+    cache0 = torch.randn(6, 4, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
+    rows = torch.tensor([4, 1, 2], device=device, dtype=torch.int32)
+    has = torch.tensor([True, False, True], device=device)
+    h0 = cache0[rows.long()].clone()
+    h0[~has] = 0
+    o_ref, ht_ref = run_reference(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log,
+        dt_bias,
+        scale,
+        cu_seqlens=cu_seqlens,
+        initial_state=h0,
+        output_final_state=True,
+        state_v_first=True,
+    )
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", flash)
+    cache, out = cache0.clone(), torch.empty_like(v)
+    calls, real = [], _chunk_fwd.flash_kda_fwd
+    monkeypatch.setattr(
+        _chunk_fwd, "flash_kda_fwd", lambda **kw: calls.append(1) or real(**kw)
+    )
+    o, ht = chunk_kimi_delta_attn(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        scale=scale,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        lower_bound=LOWER_BOUND,
+        cu_seqlens=cu_seqlens,
+        state_v_first=True,
+        chunk_size=FLASH_KDA_CHUNK,
+        out=out,
+        state_cache=cache,
+        state_indices=rows,
+        has_initial_state=has,
+    )
+    assert ht is None and o.data_ptr() == out.data_ptr()
+    assert len(calls) == int(flash), "the call took the other path"
+    tol = 2e-2 if flash else 1e-6
+    assert rel_err(out, o_ref) < tol
+    assert rel_err(cache[rows.long()], ht_ref) < tol
+    untouched = [0, 3, 5]
+    assert torch.equal(cache[untouched], cache0[untouched])
+
+
+@pytest.mark.parametrize("flash", [True, False], ids=["flash_kda", "default"])
+def test_a_paged_call_is_refused_or_read_alike_on_either_path(flash, monkeypatch):
+    """The refusals of the paged-call contract (`_check_paged_call`) happen
+    before the cache moves, and an integer `has_initial_state` reads as the
+    bool one, on both paths."""
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", flash)
+    lens = [64, 96]
+    cu_seqlens = torch.tensor([0, 64, 160], device=device, dtype=torch.long)
+    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, sum(lens), 4)
+    cache0 = torch.randn(3, 4, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
+    rows = torch.tensor([2, 0], device=device, dtype=torch.int32)
+
+    def call(out, has, cache, **over):
+        kw = {
+            "out": out,
+            "state_cache": cache,
+            "state_indices": rows,
+            "has_initial_state": has,
+            "state_v_first": True,
+            **over,
+        }
+        chunk_kimi_delta_attn(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=LOWER_BOUND,
+            cu_seqlens=cu_seqlens,
+            chunk_size=FLASH_KDA_CHUNK,
+            **kw,
+        )
+        return cache
+
+    wide = torch.empty(1, sum(lens), 4, 2 * K_DIM, device=device, dtype=v.dtype)
+    h0 = torch.zeros(len(lens), 4, K_DIM, K_DIM, device=device, dtype=torch.float32)
+    good = torch.empty_like(v)
+    has_cpu = torch.tensor([True, False], device="cpu")
+    refusals = [
+        ("out must be contiguous", wide[..., :K_DIM], {}),
+        ("out shape", wide, {}),
+        ("replaces initial_state", good, {"initial_state": h0}),
+        ("needs state_indices", good, {"state_indices": None}),
+        ("V-first", good, {"state_v_first": False}),
+        ("explicit out buffer", None, {}),
+        ("must have N=2 entries", good, {"state_indices": rows[:1]}),
+        ("must be an fp32", good, {"state_cache": cache0.bfloat16()}),
+        ("state_indices must be on", good, {"state_indices": rows.cpu()}),
+        ("has_initial_state must be on", good, {"has_initial_state": has_cpu}),
+        ("out must be on", good.cpu(), {}),
+        ("state_cache must be on", good, {"state_cache": cache0.cpu()}),
+    ]
+    for message, out, over in refusals:
+        cache = cache0.clone()
+        with pytest.raises(ValueError, match=message):
+            call(out, torch.tensor([True, False], device=device), cache, **over)
+        assert torch.equal(cache, cache0), message
+    # flash_kda_fwd's direct callers get the same refusals.
+    cache = cache0.clone()
+    with pytest.raises(ValueError, match="explicit out buffer"):
+        flash_kda_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            lower_bound=LOWER_BOUND,
+            state_v_first=True,
+            cu_seqlens=cu_seqlens,
+            state_cache=cache,
+            state_indices=rows,
+            has_initial_state=torch.tensor([True, False], device=device),
+        )
+    assert torch.equal(cache, cache0)
+    # False first: an int32 [0, 1] read as bytes would still look like the bool.
+    has = torch.tensor([False, True], device=device)
+    as_bool = call(torch.empty_like(v), has, cache0.clone())
+    as_int = call(torch.empty_like(v), has.int(), cache0.clone())
+    assert torch.equal(as_int, as_bool)
 
 
 def test_chunked_prefill_equivalence():
@@ -826,14 +980,21 @@ def test_paged_cache_matches_dense(T, chunks_per_seg, gluon_k2):
     assert torch.count_nonzero(cache[[0, -1]]).item() == 0
 
 
-@pytest.mark.parametrize("seg", ["0", "4"])
-def test_paged_cache_has_initial_state_false(seg, monkeypatch):
+@pytest.mark.parametrize(
+    "seg, default",
+    [("0", False), ("4", False), ("0", True)],
+    ids=["flash_kda", "flash_kda-segmented", "default"],
+)
+def test_paged_cache_has_initial_state_false(seg, default, monkeypatch):
     """A zero-start slot is never read: its NaN contents must not leak.
 
     ``seg="4"`` cuts the 8-chunk sequence into two segments, so the load under
     test is the segment kernel's incoming-state load as well as the scan's.
+    ``default`` serves the same call on the default pipeline's gather, which
+    has no segments.
     """
     monkeypatch.setenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", seg)
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", not default)
     H = 4
     args = make_inputs(1, 256, H)
     v = args[2]
@@ -864,8 +1025,10 @@ def test_paged_cache_has_initial_state_false(seg, monkeypatch):
     assert torch.equal(cache[indices], ht_zero)
 
 
-def test_paged_cache_padded_stride_writes_live_pool():
-    """stride(0) padding must not trigger a packed copy."""
+@pytest.mark.parametrize("default", [False, True], ids=["flash_kda", "default"])
+def test_paged_cache_padded_stride_writes_live_pool(default, monkeypatch):
+    """stride(0) padding must not trigger a packed copy, on either path."""
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", not default)
     H = 4
     args = make_inputs(1, 256, H)
     v = args[2]
@@ -894,244 +1057,6 @@ def test_paged_cache_padded_stride_writes_live_pool():
     for slot in (0, int(indices.item()) + 1):
         row = storage[slot * slot_stride : (slot + 1) * slot_stride]
         assert torch.count_nonzero(row).item() == 0
-
-
-def _cu_seqlens_pair(lens):
-    """``cu_seqlens`` on the device and the same values on the host."""
-    host = torch.tensor([0, *lens], dtype=torch.int32, device="cpu").cumsum(0).int()
-    return host.to(device), host
-
-
-def _expected_chunk_indices(lens, chunk_size):
-    """``prepare_chunk_indices``' rows from the sequence lengths, by repeat_interleave
-    rather than by its loop."""
-    counts = torch.tensor([-(-n // chunk_size) for n in lens], device="cpu")
-    seq = torch.repeat_interleave(torch.arange(len(lens), device="cpu"), counts)
-    chunk = (
-        torch.arange(seq.numel(), device="cpu")
-        - (torch.cumsum(counts, 0) - counts)[seq]
-    )
-    return torch.stack([seq, chunk], 1).int()
-
-
-def test_prepare_chunk_indices_numbers_empty_sequences():
-    """A chunk's sequence id indexes cu_seqlens, so an empty sequence still counts."""
-    lens, chunk_size = [0, 100, 0, 0, 257, 33], 64
-    cu_seqlens, _ = _cu_seqlens_pair(lens)
-    got = prepare_chunk_indices(cu_seqlens, chunk_size)
-    assert got.dtype == cu_seqlens.dtype and got.device == cu_seqlens.device
-    assert torch.equal(got.cpu(), _expected_chunk_indices(lens, chunk_size))
-
-
-def test_prepare_chunk_indices_keeps_a_cpu_tensor_on_the_cpu():
-    """A CPU cu_seqlens gives a CPU table: there is no stream to upload on."""
-    lens, chunk_size = [0, 100, 0, 257, 33], 64
-    _, host = _cu_seqlens_pair(lens)
-    got = prepare_chunk_indices(host, chunk_size)
-    assert got.dtype == host.dtype and got.device == host.device
-    assert torch.equal(got, _expected_chunk_indices(lens, chunk_size))
-
-
-# The chunk-index uploads are cached on the sequence bounds and shared across
-# streams: an upload queued on one stream is read on another. X and Y have
-# tables of the same size and different contents (the first two sequences swap
-# their chunk counts), so a table read before its upload landed, or after its
-# block was reused for another, differs from the right one. Z is a third set of
-# bounds.
-_C = FLASH_KDA_CHUNK
-_LENS_X, _LENS_Y, _LENS_Z = [2 * _C, _C, _C], [_C, 2 * _C, _C], [_C] * 4
-
-
-def _clear_upload_caches():
-    _index._chunk_indices_from_bounds.cache_clear()
-
-
-@functools.cache
-def _sleep_cycles_per_second():
-    n = 10_000_000
-    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-    torch.cuda._sleep(n)  # the first launch is slow
-    torch.cuda.synchronize()
-    start.record()
-    torch.cuda._sleep(n)
-    end.record()
-    end.synchronize()
-    return n / (start.elapsed_time(end) / 1e3)
-
-
-def _gpu_sleep(seconds):
-    """Queue about ``seconds`` of idle device time on the current stream."""
-    torch.cuda._sleep(int(seconds * _sleep_cycles_per_second()))
-
-
-def _prepare_index(lens, n):
-    """``n`` launchers of ``prepare_chunk_indices`` on ``lens``. Inputs are built
-    and synchronized here; a launch queues the call and a copy of its table on
-    the current stream and returns the copy."""
-    cu_seqlens, cu_seqlens_cpu = _cu_seqlens_pair(lens)
-    torch.cuda.synchronize()
-    return [
-        lambda: prepare_chunk_indices(cu_seqlens, _C, cu_seqlens_cpu).clone()
-        for _ in range(n)
-    ]
-
-
-def _index_reference(lens):
-    """The table from its definition: a row [sequence, chunk in sequence] per chunk."""
-    rows = [[i, c] for i, n in enumerate(lens) for c in range(-(-n // _C))]
-    return torch.tensor(rows, dtype=torch.int32, device=device)
-
-
-_UPLOAD_ROUTES = {
-    "index": (_prepare_index, _index_reference),
-}
-
-
-@pytest.fixture
-def stream_pair():
-    """Two streams of different priority, so that a backlog on one is less likely
-    to hold up the other (the second-stream test checks that it does not)."""
-    _clear_upload_caches()
-    yield torch.cuda.Stream(priority=0), torch.cuda.Stream(priority=-1)
-    torch.cuda.synchronize()
-    _clear_upload_caches()
-
-
-@pytest.mark.parametrize("route", _UPLOAD_ROUTES)
-def test_cached_metadata_on_second_stream_sees_the_upload(route, stream_pair):
-    """A cache hit on stream B waits for the copy stream A queued behind a
-    backlog, rather than reading the block before the copy lands."""
-    prepare, reference = _UPLOAD_ROUTES[route]
-    a, b = stream_pair
-    expected = reference(_LENS_X)
-    (launch_y,) = prepare(_LENS_Y, 1)
-    launch_a, launch_b = prepare(_LENS_X, 2)
-    # Leave A's allocator a freed block that holds Y's table, for X's miss.
-    with torch.cuda.stream(a):
-        launch_y()
-    a.synchronize()
-    _clear_upload_caches()
-    with torch.cuda.stream(a):
-        _gpu_sleep(0.5)
-        launch_a()  # the miss: its copy queues behind the sleep
-    with torch.cuda.stream(b):
-        got = launch_b()  # the hit
-    torch.cuda.synchronize()
-    assert torch.equal(got, expected)
-
-
-def test_cached_metadata_outlives_its_eviction_on_second_stream(stream_pair):
-    """The cache may evict a table that stream B's queued kernels still read: its
-    block must not be handed to a new upload before B is done."""
-    prepare, reference = _UPLOAD_ROUTES["index"]
-    a, b = stream_pair
-    expected = reference(_LENS_X)
-    (launch_y,) = prepare(_LENS_Y, 1)
-    launch_a, launch_b = prepare(_LENS_X, 2)
-    with torch.cuda.stream(a):
-        launch_a()  # X's miss, uploaded on A
-    a.synchronize()
-    with torch.cuda.stream(b):
-        _gpu_sleep(0.5)
-        got = launch_b()  # the hit: its kernels queue behind the sleep
-    _clear_upload_caches()  # X's table is evicted while B has yet to read it
-    with torch.cuda.stream(a):
-        launch_y()  # an upload of the same size, onto X's block if it was freed
-    torch.cuda.synchronize()
-    assert torch.equal(got, expected)
-
-
-@pytest.mark.parametrize("route", _UPLOAD_ROUTES)
-def test_second_stream_hit_does_not_wait_for_later_work(route, stream_pair):
-    """A hit on stream B waits for the copy only, not for work queued on stream A
-    after it."""
-    prepare, _ = _UPLOAD_ROUTES[route]
-    a, b = stream_pair
-    launch_a, launch_warm, launch_b = prepare(_LENS_X, 3)
-    with torch.cuda.stream(a):
-        launch_a()
-    a.synchronize()
-    with torch.cuda.stream(b):
-        launch_warm()
-    b.synchronize()
-    backlog_done = torch.cuda.Event()
-    with torch.cuda.stream(a):
-        _gpu_sleep(0.5)
-        backlog_done.record(a)
-    # Work unrelated to the upload must get past the backlog, or the two streams
-    # do not run alongside each other here and this test cannot tell.
-    control = torch.cuda.Event()
-    with torch.cuda.stream(b):
-        torch.ones(1, device=device, dtype=torch.float32).add_(1)
-        control.record(b)
-    control.synchronize()
-    if backlog_done.query():
-        pytest.skip("stream B does not run alongside stream A's backlog on this device")
-    hit_done = torch.cuda.Event()
-    with torch.cuda.stream(b):
-        launch_b()
-        hit_done.record(b)
-    hit_done.synchronize()
-    assert not backlog_done.query(), "the hit waited for work queued after the upload"
-
-
-@pytest.mark.parametrize("route", _UPLOAD_ROUTES)
-def test_graph_replay_after_metadata_cache_eviction(route):
-    """A graph replays the table it captured at a fixed address, so the table
-    outlives its eviction from the cache and its block is not reused."""
-    prepare, reference = _UPLOAD_ROUTES[route]
-    _clear_upload_caches()
-    expected = reference(_LENS_X)
-    (launch_y,) = prepare(_LENS_Y, 1)
-    launch_x, launch_captured = prepare(_LENS_X, 2)
-    launch_x()  # compile, autotune and the cache entry the capture hits
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = launch_captured()
-    _clear_upload_caches()
-    launch_y()  # an upload of the same size, onto the table's block if it was freed
-    torch.cuda.synchronize()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(captured, expected)
-    _clear_upload_caches()
-
-
-@pytest.mark.parametrize("route", _UPLOAD_ROUTES)
-def test_metadata_cache_miss_during_capture_raises(route):
-    """Building a table in capture would bake a read of a host buffer into the
-    graph, so a miss there raises, and the capture ends cleanly."""
-    prepare, reference = _UPLOAD_ROUTES[route]
-    _clear_upload_caches()
-    (launch_warm,) = prepare(_LENS_X, 1)
-    launch_miss, launch_after = prepare(_LENS_Z, 2)
-    launch_warm()  # compile and autotune
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with (
-        pytest.raises(RuntimeError, match="cannot be built during graph capture"),
-        torch.cuda.graph(graph),
-    ):
-        # A node, so the capture can end.
-        torch.ones(1, device=device, dtype=torch.float32).add_(1)
-        launch_miss()
-    assert not torch.cuda.is_current_stream_capturing()
-    got = launch_after()
-    torch.cuda.synchronize()
-    assert torch.equal(got, reference(_LENS_Z))
-    _clear_upload_caches()
-
-
-def test_prepare_chunk_indices_under_cuda_default_device():
-    """Factory calls follow the default device, and only CPU tensors can be pinned,
-    so the staging tensor is made on the CPU explicitly."""
-    cu_seqlens, cu_seqlens_cpu = _cu_seqlens_pair(_LENS_Z)
-    _clear_upload_caches()
-    with torch.device(device):
-        got = prepare_chunk_indices(cu_seqlens, _C, cu_seqlens_cpu)
-    assert torch.equal(got, _index_reference(_LENS_Z))
-    _clear_upload_caches()
 
 
 def _bands(*xs, skew=0):

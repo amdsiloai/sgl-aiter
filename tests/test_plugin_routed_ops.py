@@ -188,10 +188,11 @@ def _sparse_prefill_args(tokens=2, heads=1, dim=512):
 def test_sparse_prefill_serves_through_either_public_spelling(monkeypatch):
     """`mla_sparse_prefill` and `pa_sparse_prefill_opus` are one op.
 
-    They take the same arguments and reach the same routed op; the second
-    name differs only by pinning the native backend to opus. Routing their
-    convergence point is what makes a provider reach the callers who use the
-    backend-named spelling -- which, on the DSV4.1 prefill path, is all of them.
+    They take the same arguments and forward them unchanged to the same
+    implementation; the second name differs only by pinning the backend the
+    first one would have chosen anyway. Routing their convergence point is
+    what makes a provider reach the callers who use the backend-named
+    spelling -- which, on the DSV4.1 prefill path, is all of them.
     """
 
     from aiter.ops.mla_sparse_prefill import mla_sparse_prefill
@@ -214,16 +215,13 @@ def test_sparse_prefill_serves_through_either_public_spelling(monkeypatch):
     assert provider.select_calls == 2
 
 
-@pytest.mark.parametrize("backend", ["opus", "triton"])
-def test_the_backend_pin_is_not_part_of_the_sparse_prefill_contract(
-    monkeypatch, backend
-):
+def test_the_backend_pin_is_not_part_of_the_sparse_prefill_contract(monkeypatch):
     """`backend=` is answered above the routed layer, so it never reaches a provider.
 
     A provider serving this contract has one kernel, not a choice of AITER's;
     being handed a pin it cannot satisfy would leave it declining every call
-    from the spelling that pins. The pin selects only the native fallback,
-    which runs when no provider serves the call.
+    from the spelling that pins. The dispatcher settles the native backend
+    first and the op begins below that.
     """
 
     from aiter.ops.mla_sparse_prefill import mla_sparse_prefill
@@ -236,7 +234,7 @@ def test_the_backend_pin_is_not_part_of_the_sparse_prefill_contract(
         plugin, "_entry_points", lambda: (_EntryPoint("aklr", provider),)
     )
 
-    result = mla_sparse_prefill(**_sparse_prefill_args(), backend=backend)
+    result = mla_sparse_prefill(**_sparse_prefill_args(), backend="opus")
 
     assert plugin.last_decision().route == "provider"
     assert torch.equal(result, served)
@@ -924,7 +922,11 @@ def test_measured_selection_follows_real_timings(monkeypatch):
     )
     winner.op_versions = {"rmsnorm": {2}}
 
-    plugin.configure(enable=("loser", "winner"), source="test")
+    plugin.configure(
+        enable=("loser", "winner"),
+        source="test",
+        selection_policy="reported_latency",
+    )
     monkeypatch.setattr(
         plugin,
         "_entry_points",
@@ -966,7 +968,11 @@ def test_a_reporting_provider_that_lost_leaves_the_call_native(monkeypatch):
         _reporting("loser", _torch_rmsnorm, torch_us, native_us, "aiter native"),
     )
     loser.op_versions = {"rmsnorm": {2}}
-    plugin.configure(enable=("loser",), source="test")
+    plugin.configure(
+        enable=("loser",),
+        source="test",
+        selection_policy="reported_latency",
+    )
     monkeypatch.setattr(plugin, "_entry_points", lambda: (_EntryPoint("l", loser),))
 
     small = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
@@ -995,7 +1001,11 @@ def test_a_comparison_made_at_capture_is_the_one_every_replay_runs(monkeypatch):
     )
     faster.op_versions = {"rmsnorm": {2}}
 
-    plugin.configure(enable=("slower", "faster"), source="test")
+    plugin.configure(
+        enable=("slower", "faster"),
+        source="test",
+        selection_policy="reported_latency",
+    )
     monkeypatch.setattr(
         plugin,
         "_entry_points",
@@ -1037,6 +1047,7 @@ def test_a_comparison_made_at_capture_is_the_one_every_replay_runs(monkeypatch):
 import aiter.fused_moe
 import aiter.mla
 import aiter.ops.attention
+import aiter.ops.gemm_fusion.sp_qkv.op
 import aiter.ops.gemm_op_a8w8
 import aiter.ops.mha
 import aiter.ops.mhc
@@ -1224,6 +1235,13 @@ def _route_cases():
             2.5,
             None,
         ),
+        # The routed contract drops `logits`/`return_logits` and returns lse
+        # alone, as `mla_paged_decode` below: an empty tensor when
+        # return_lse is False (a custom op cannot return `Optional[Tensor]`,
+        # and `logits` sometimes aliases the mutated `o` -- see
+        # `_mla_decode_fwd_routed`'s docstring in aiter/mla.py). Only an
+        # explicit return_logits=False is routed; the default stays native so
+        # existing callers keep their original first result.
         "mla_decode_fwd": (
             lambda: mla_decode_fwd(
                 _z(2, 4, 576),
@@ -1235,10 +1253,11 @@ def _route_cases():
                 torch.ones(2, dtype=torch.int32),
                 1,
                 logit_cap=30.0,
+                return_logits=False,
             ),
             "logit_cap",
             30.0,
-            (out, None),
+            _z(0),
         ),
         # The provider returns lse alone: an empty tensor when return_lse is False.
         "mla_paged_decode": (
@@ -1472,10 +1491,50 @@ def test_the_public_name_hands_a_provider_the_whole_contract(monkeypatch, case):
         assert (
             kwargs[name] == value
         ), f"{op}: keyword-only {name} did not arrive by keyword"
-    if case == "mla_paged_decode":
+    if case in ("mla_paged_decode", "mla_decode_fwd"):
         assert result[1] is None, "return_lse=False must give no lse"
     elif isinstance(served, torch.Tensor):
         assert torch.equal(result, served)
+
+
+@pytest.mark.parametrize("return_logits", [None, True])
+def test_mla_decode_fwd_default_keeps_the_native_result(monkeypatch, return_logits):
+    """Only an explicit return_logits=False is routed.
+
+    The native path hands some callers per-split FP32 partial logits as the
+    first result even when they leave return_logits out, and they read it
+    (op_tests/test_mla_persistent.py does). The routed contract returns `o`
+    there instead, so routing the default would change what an existing
+    caller gets back. The provider is enabled and must come out untouched;
+    the native body is replaced so this runs without a device.
+    """
+    from aiter import mla
+
+    provider = _serve(monkeypatch, "mla_decode_fwd", _candidate("aklr", _z(0)))
+    sentinel = ("native-ran", None)
+    seen = {}
+
+    def native(*args, **kwargs):
+        seen.update(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(mla, "_mla_decode_fwd_native", native)
+    kwargs = {} if return_logits is None else {"return_logits": return_logits}
+    result = mla.mla_decode_fwd(
+        _z(2, 4, 576),
+        _z(8, 1, 1, 576),
+        _z(2, 4, 512),
+        torch.tensor([0, 1, 2], dtype=torch.int32),
+        torch.tensor([0, 4, 8], dtype=torch.int32),
+        _z(8, dtype=torch.int32),
+        torch.ones(2, dtype=torch.int32),
+        1,
+        **kwargs,
+    )
+
+    assert result is sentinel, "the call did not reach the native body"
+    assert seen["return_logits"] is bool(return_logits)
+    assert provider.asked == [], "a provider was asked to select"
 
 
 @pytest.mark.parametrize(

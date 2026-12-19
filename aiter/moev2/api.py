@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
+from aiter.aot.flydsl.call_warm_up import MOE_REPLAY, replayed_entry
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.presorted_moe import drop_presort_after
@@ -56,8 +57,6 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         has_a1_scale=c["a1_scale"] is not None,
         gfx=get_gfx_runtime(),
         gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-        expert=c.E,
-        inter_dim=c.inter_dim,
     )
     if c["quant_dtype_a"] is not None:
         q_dtype_a = c["quant_dtype_a"]
@@ -106,6 +105,7 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         "has_global_scale": (
             c["w1_global_scale"] is not None or c["w2_global_scale"] is not None
         ),
+        "_exclude_flydsl_blockscale": False,
         "block_size_M": c.block_size_M,
     }
     return args, kwargs, q_dtype_a
@@ -323,12 +323,20 @@ def fhmoe_call(call) -> dict | None:
     }
 
 
+# The error of a v2 API call no active path claims: the v2 API has no legacy fallback.
 NO_PATH = (
     "no aiter.moev2 path handles this fused_moe call yet; "
     "use aiter.fused_moe.fused_moe (the legacy code)"
 )
 
 
+@replayed_entry(
+    "moev2_fused_moe",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    **MOE_REPLAY,
+)
 @drop_presort_after
 def fused_moe(
     hidden_states,
@@ -377,7 +385,10 @@ def fused_moe(
     post_gemm2_rms_eps: float = 1e-6,
     post_gemm2_rms_zero_centered: bool = False,
 ):
-    """Same contract as `aiter.fused_moe.fused_moe`, served by aiter.moev2."""
+    """Same contract as `aiter.fused_moe.fused_moe`, served by aiter.moev2. That
+    includes `swiglu_limit`: for SiLU, None, 0 and inf do not clamp; for Swiglu, None
+    and 0 clamp at 7.0 and inf does not; other activations and g1u0 calls ignore it
+    (`aiter.ops.moe_limits.activation_clamp`)."""
     if herd_topk and (w1_global_scale is not None or w2_global_scale is not None):
         raise ValueError("herd_topk does not support NVFP4 global scales")
     for path, path_call in claiming_paths(dict(locals())):
