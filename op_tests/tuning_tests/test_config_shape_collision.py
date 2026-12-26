@@ -33,9 +33,11 @@ Run:
     python3 -m unittest op_tests.tuning_tests.test_config_shape_collision -v
 """
 
+import ast
 import csv
 import errno
 import os
+import pathlib
 import shutil
 import sys
 import tempfile
@@ -54,54 +56,50 @@ AITER_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
 
-# (env var name, tuned-file base name) for every family registered in
-# AITER_CONFIGS.*_FILE (aiter/jit/core.py). These are the families merged at
-# runtime; the merge set and dedup key are resolved entirely by get_config_file.
-FAMILIES = [
-    ("AITER_CONFIG_GEMM_A4W4", "a4w4_blockscale_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A6W6", "a6w6_blockscale_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A6W4_ASM", "a6w4_asm_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A4W6_ASM", "a4w6_asm_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A8W8", "a8w8_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE", "a8w8_bpreshuffle_tuned_gemm"),
-    ("AITER_CONFIG_GEMM_A8W8_BLOCKSCALE", "a8w8_blockscale_tuned_gemm"),
-    (
-        "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE",
-        "a8w8_blockscale_bpreshuffle_tuned_gemm",
-    ),
-    (
-        "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE",
-        "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm",
-    ),
-    (
-        "AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE",
-        "a8w8_mxfp8_bpreshuffle_tuned_gemm",
-    ),
-    (
-        "AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE",
-        "a4w4_mxscale_bpreshuffle_tuned_gemm",
-    ),
-    ("AITER_CONFIG_A8W8_BATCHED_GEMM", "a8w8_tuned_batched_gemm"),
-    ("AITER_CONFIG_BF16_BATCHED_GEMM", "bf16_tuned_batched_gemm"),
-    (
-        "AITER_CONFIG_BATCHED_GEMM_A8W8_BLOCKSCALE_MXSCALE",
-        "batched_gemm_a8w8_blockscale_mxscale_tuned",
-    ),
-    (
-        "AITER_CONFIG_BATCHED_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE",
-        "batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned",
-    ),
-    ("AITER_CONFIG_GEMM_BF16", "bf16_tuned_gemm"),
-    ("AITER_CONFIG_CONV3D_BF16", "bf16_tuned_conv3d"),
-    ("AITER_CONFIG_FMOE", "tuned_fmoe"),
-    ("AITER_CONFIG_FMOE_SWIGLU_LIMIT", "tuned_swiglu_limit_fmoe"),
-    ("AITER_CONFIG_FMOE_STAGE2_FP8", "tuned_stage2_fp8_fmoe"),
-    ("AITER_CONFIG_FHMOE", "tuned_fhmoe"),
-    ("AITER_CONFIG_MQA_LOGITS", "tuned_mqa_logits"),
-    ("AITER_CONFIG_GROUPED_FMOE", "tuned_grouped_fmoe"),
-    ("AITER_CONFIG_GDN_K5_OPT", "chunk_gdn_h_opt_tuned"),
-    ("AITER_CONFIG_PAGED_MQA_LOGITS", "paged_mqa_logits_tuned"),
-]
+
+def _discover_registered_families(core_path: str) -> list[tuple[str, str]]:
+    """Extract every ``(env_name, tuned_file_name)`` registered on
+    ``AITER_CONFIG.*_FILE`` in ``aiter/jit/core.py`` so newly added config
+    families are automatically collision-tested without editing a hardcoded list."""
+    with open(core_path, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=core_path)
+    families: list[tuple[str, str]] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "AITER_CONFIG":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name.endswith("_FILE"):
+                    for sub in ast.walk(item):
+                        if (
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr == "get_config_file"
+                            and len(sub.args) >= 3
+                            and isinstance(sub.args[0], ast.Constant)
+                            and isinstance(sub.args[2], ast.Constant)
+                        ):
+                            families.append((sub.args[0].value, sub.args[2].value))
+    return families
+
+
+# (env var name, tuned-file base name) dynamically discovered from every
+# AITER_CONFIG.*_FILE property in aiter/jit/core.py.
+FAMILIES = _discover_registered_families(
+    os.path.join(AITER_ROOT, "aiter", "jit", "core.py")
+)
+
+
+# (env var, tuned name, untuned name) of the synthetic families below. Lookups
+# read the swiglu_limit family by exact _tag, the a8w8_blockscale one without.
+_A8W8_BLOCKSCALE_FAMILY = (
+    "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE",
+    "a8w8_blockscale_tuned_gemm",
+    "a8w8_blockscale_untuned_gemm",
+)
+_SWIGLU_LIMIT_FAMILY = (
+    "AITER_CONFIG_FMOE_SWIGLU_LIMIT",
+    "tuned_swiglu_limit_fmoe",
+    "untuned_swiglu_limit_fmoe",
+)
 
 
 def _cache_clear():
@@ -155,10 +153,17 @@ class TestConfigShapeCollision(unittest.TestCase):
 
     @staticmethod
     def _build_synthetic_family(
-        root, dup, *, with_model_file=True, canonical_raw=None, model_raw=None
+        root,
+        dup,
+        *,
+        with_model_file=True,
+        canonical_raw=None,
+        model_raw=None,
+        family=_A8W8_BLOCKSCALE_FAMILY,
     ):
         """Write a minimal isolated config tree for one family and return
-        (env_name, name). Uses the a8w8_blockscale family (untuned key = M,N,K).
+        (env_name, name). `family` names it, the a8w8_blockscale family by
+        default; its untuned key is M,N,K either way.
 
         `dup` makes the second row repeat the first row's key instead of using a
         distinct shape. `with_model_file` decides which resolution path that
@@ -168,12 +173,11 @@ class TestConfigShapeCollision(unittest.TestCase):
         is handed straight back. `canonical_raw` and `model_raw` override the
         canonical and model_configs file contents verbatim, for malformed input
         or cells written a particular way."""
-        name = "a8w8_blockscale_tuned_gemm"
-        env_name = "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE"
+        env_name, name, untuned_name = family
         cfg = os.path.join(root, "aiter", "configs")
         os.makedirs(os.path.join(cfg, "model_configs"), exist_ok=True)
         # untuned header drives the dedup key columns.
-        with open(os.path.join(cfg, "a8w8_blockscale_untuned_gemm.csv"), "w") as f:
+        with open(os.path.join(cfg, f"{untuned_name}.csv"), "w") as f:
             f.write("M,N,K\n")
         header = "gfx,cu_num,M,N,K,us\n"
         second_row = f"gfx950,256,{'1,64,128' if dup else '2,64,128'},20.0\n"
@@ -317,14 +321,20 @@ class TestConfigShapeCollision(unittest.TestCase):
 
     # ---- merge output: cells as written, numeric keys, numeric us ----
 
-    def _merge_synthetic(self, canonical_raw, model_raw):
+    def _merge_synthetic(
+        self, canonical_raw, model_raw, family=_A8W8_BLOCKSCALE_FAMILY
+    ):
         """Merge a synthetic family whose two tables are given verbatim.
         Returns (error or None, merged text or None, canonical text, model
         text); the sources are read back after any dedup rewrite."""
         tmp = tempfile.mkdtemp(prefix="aiter_cfg_merge_")
         try:
             env_name, name = self._build_synthetic_family(
-                tmp, dup=False, canonical_raw=canonical_raw, model_raw=model_raw
+                tmp,
+                dup=False,
+                canonical_raw=canonical_raw,
+                model_raw=model_raw,
+                family=family,
             )
             err = merged = None
             try:
@@ -367,6 +377,81 @@ class TestConfigShapeCollision(unittest.TestCase):
         self.assertIsNotNone(err, "256 and 256.0 were not seen as one shape")
         self.assertIn("duplicate shape", err.lower())
 
+    def test_merge_keys_tag_as_live_or_fallback(self):
+        """In a family read without a tag, read_table skips flydsl_fallback rows
+        and serves every other row whatever its _tag, so two live rows for one
+        shape collide even when their labels differ: here a label against the 0
+        the merge fills into a table without the column. A fallback row may sit
+        beside the live one. read_table compares the label exactly, so a padded
+        "flydsl_fallback " is live."""
+        model = "gfx,cu_num,M,N,K,us\ngfx950,256,1,64,128,20.0\n"
+        for tag, collides in (
+            ("fused_expert", True),
+            ("flydsl_fallback", False),
+            ("flydsl_fallback ", True),
+        ):
+            with self.subTest(tag=tag):
+                err, _, _, _ = self._merge_synthetic(
+                    f"gfx,cu_num,M,N,K,us,_tag\ngfx950,256,1,64,128,10.0,{tag}\n",
+                    model,
+                )
+                if collides:
+                    self.assertIn("duplicate shape", (err or "").lower())
+                    self.assertIn("'_tag (fallback or live)']", err)
+                else:
+                    self.assertIsNone(err, err)
+
+    def test_merge_keys_tag_as_written_where_lookups_select_by_tag(self):
+        """fused_moe reads tuned_swiglu_limit_fmoe by exact _tag, one limit per
+        call. Rows of one shape tagged for different limits are each served for
+        their own limit, and a limit's row sits beside the row it replaced
+        (`<tag>;flydsl_fallback`). Only a repeated tag collides."""
+        model = "gfx,cu_num,M,N,K,us,_tag\ngfx950,256,1,64,128,20.0,swiglu_limit=5\n"
+        for tag, collides in (
+            ("swiglu_limit=7", False),
+            ("swiglu_limit=5;flydsl_fallback", False),
+            ("swiglu_limit=5", True),
+        ):
+            with self.subTest(tag=tag):
+                err, _, _, _ = self._merge_synthetic(
+                    f"gfx,cu_num,M,N,K,us,_tag\ngfx950,256,1,64,128,10.0,{tag}\n",
+                    model,
+                    family=_SWIGLU_LIMIT_FAMILY,
+                )
+                if collides:
+                    self.assertIn("duplicate shape", (err or "").lower())
+                    self.assertIn("'_tag']", err)
+                else:
+                    self.assertIsNone(err, err)
+
+    def test_merge_refuses_power_row_against_latency_row_keyed_differently(self):
+        """A power row and a latency row for one shape are never ranked against
+        each other, however the two tables write the key: the merge names the
+        conflict and keeps both sources as they are. Grouped on the raw cells, the
+        rows would fall into separate groups on a label or on 256 against 256.0,
+        and the slower one would be deleted from its source."""
+        tagged = (
+            "gfx,cu_num,M,N,K,us,select,_tag\n"
+            "gfx950,256,1,64,128,10.0,power,fused_expert\n"
+        )
+        untagged = "gfx,cu_num,M,N,K,us,select\ngfx950,256,1,64,128,10.0,power\n"
+        for case, canonical, latency_cu in (
+            ("another tag", tagged, "256"),
+            ("another tag and spelling", tagged, "256.0"),
+            ("another spelling", untagged, "256.0"),
+        ):
+            with self.subTest(case=case):
+                model = f"gfx,cu_num,M,N,K,us\ngfx950,{latency_cu},1,64,128,20.0\n"
+                err, _, canonical_after, model_after = self._merge_synthetic(
+                    canonical, model
+                )
+                self.assertIn(
+                    "a power-tuned row and a latency row share a shape", err or ""
+                )
+                self.assertIn("No config file was rewritten", err or "")
+                self.assertEqual(canonical_after, canonical)
+                self.assertEqual(model_after, model)
+
     def test_dedup_keeps_lowest_us_despite_unparseable_cell(self):
         """A written us that is not a number, here nan on an unrelated row, must
         not turn the lowest-us pick into a text sort, which keeps 10.5 over 9.5
@@ -380,6 +465,30 @@ class TestConfigShapeCollision(unittest.TestCase):
         self.assertIn("duplicate shape", (err or "").lower())
         self.assertNotIn("10.5", canonical)
         self.assertIn("9.5", model)
+
+    def test_model_tables_merge_in_name_order(self):
+        """The model tables merge in name order, whatever order the filesystem
+        lists them in: readers keep the first of a repeated key, and the merged
+        columns follow the files' order (ROCm/aiter#9865)."""
+        tmp = tempfile.mkdtemp(prefix="aiter_cfg_order_")
+        try:
+            model_dir = os.path.join(tmp, "aiter", "configs", "model_configs")
+            os.makedirs(model_dir)
+            names = [f"{m}_a8w8_tuned_gemm.csv" for m in ("b", "c", "a")]
+            for name in names:
+                open(os.path.join(model_dir, name), "w").close()
+            core.AITER_ROOT_DIR = tmp
+            real_glob = pathlib.Path.glob
+
+            def reversed_glob(path, *args, **kwargs):
+                return iter(sorted(real_glob(path, *args, **kwargs), reverse=True))
+
+            with mock.patch.object(pathlib.Path, "glob", reversed_glob):
+                found = core.model_config_files("a8w8_tuned_gemm")
+            self.assertEqual([os.path.basename(p) for p in found], sorted(names))
+        finally:
+            core.AITER_ROOT_DIR = self._tmp
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_a4w4_blockscale(self):
         self._check_family("AITER_CONFIG_GEMM_A4W4", "a4w4_blockscale_tuned_gemm")
@@ -564,6 +673,19 @@ class TestConfigShapeCollision(unittest.TestCase):
 
     def test_paged_mqa_logits(self):
         self._check_family("AITER_CONFIG_PAGED_MQA_LOGITS", "paged_mqa_logits_tuned")
+
+    def test_all_registered_families_no_collisions(self):
+        """Every AITER_CONFIG.*_FILE family registered in aiter/jit/core.py
+        must be collision-free, including newly added families without a
+        dedicated per-family test method above."""
+        self.assertGreaterEqual(
+            len(FAMILIES),
+            25,
+            "expected at least 25 registered config families from aiter/jit/core.py",
+        )
+        for env_name, name in FAMILIES:
+            with self.subTest(family=name, env_var=env_name):
+                self._check_family(env_name, name)
 
 
 def _fix_real_tree():

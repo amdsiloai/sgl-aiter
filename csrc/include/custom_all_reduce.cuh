@@ -158,6 +158,16 @@ DINLINE O downcast(V val)
     }
 }
 
+#ifdef USE_ROCM
+// A peer's flag may already be one barrier ahead of expected, and the uint32
+// counter wraps past zero. Arrived means equal or ahead in the same 2^31
+// window. A previous barrier's value is behind and must still wait.
+DINLINE bool flag_reached(uint32_t observed, uint32_t expected)
+{
+    return static_cast<uint32_t>(observed - expected) < 0x80000000u;
+}
+#endif
+
 // This function is meant to be used as the first synchronization in the all
 // reduce kernel. Thus, it doesn't need to make any visibility guarantees for
 // prior memory accesses. Note: volatile writes will not be reordered against
@@ -181,9 +191,11 @@ DINLINE void start_sync(const RankSignals& sg,
                                 __ATOMIC_RELAXED,
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
-        while(__scoped_atomic_load_n(&self_sg->start[blockIdx.x][threadIdx.x],
-                                     __ATOMIC_RELAXED,
-                                     __MEMORY_SCOPE_SYSTEM) < flag)
+        while(!flag_reached(__scoped_atomic_load_n(
+                                &self_sg->start[blockIdx.x][threadIdx.x],
+                                __ATOMIC_RELAXED,
+                                __MEMORY_SCOPE_SYSTEM),
+                            flag))
             ;
     }
     __syncthreads();
@@ -233,9 +245,11 @@ DINLINE void end_sync(const RankSignals& sg,
                                 final_sync ? __ATOMIC_RELAXED : __ATOMIC_RELEASE,
                                 __MEMORY_SCOPE_SYSTEM);
         // wait until we got true from all ranks
-        while(__scoped_atomic_load_n(&self_sg->end[blockIdx.x][threadIdx.x],
-                                     __ATOMIC_RELAXED,
-                                     __MEMORY_SCOPE_SYSTEM) < flag)
+        while(!flag_reached(__scoped_atomic_load_n(
+                                &self_sg->end[blockIdx.x][threadIdx.x],
+                                __ATOMIC_RELAXED,
+                                __MEMORY_SCOPE_SYSTEM),
+                            flag))
             ;
         // Pair with the peer's release once, after the flag is observed.
         if constexpr(!final_sync)
@@ -1555,12 +1569,13 @@ __global__ void __launch_bounds__(512, 1) reduce_scatter_cross_device_store(
             *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id) = add_rslt;
         }
         __syncthreads();
-        if(!active)
-            continue;
-
-        // cross device store
-        P rslt                           = *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id);
-        tmps[warp_id][rank * part + idx] = rslt;
+        if(active)
+        {
+            // cross device store
+            P rslt                           = *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id);
+            tmps[warp_id][rank * part + idx] = rslt;
+        }
+        __syncthreads();
     }
     // NOTE: must use final_sync=false (RELEASE/ACQUIRE) here. Stage 2
     // (local_device_load_rmsnorm*) on each rank reads `tmps` on the
@@ -2751,6 +2766,7 @@ __global__ void __launch_bounds__(1024, 1)
             vec                    = tmp_smem[lane_id];
             tmps[warp_id][idx_pack] = vec;
         }
+        __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;
@@ -3218,6 +3234,7 @@ __global__ void __launch_bounds__(1024, 1)
         __syncthreads();
         vec                            = tmp_smem[lane_id];
         tmps[warp_id][idx / pack_size] = vec;
+        __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;
@@ -3368,6 +3385,7 @@ __global__ void __launch_bounds__(1024, 1)
         __syncthreads();
         vec                            = tmp_smem[lane_id];
         tmps[warp_id][idx / pack_size] = vec;
+        __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;
@@ -4430,7 +4448,7 @@ __global__ void __launch_bounds__(block_size) ar_ll128_unroll2(
 // on the other ranks, never for another block of its own launch.
 //
 // Sums run in fp32 in rank order 0..ngpus-1 and round once, so every rank gets
-// the same bits.
+// the same bits. A one-shot can keep the fp32 sum instead (OutT = fp32).
 //
 // Wave split: a block is ngpus waves over the same kLamportWaveSize positions;
 // wave w talks to rank (rank + w) % ngpus only, so wave 0 is this rank, each
@@ -4517,27 +4535,51 @@ DINLINE V lamportPollSlot(const V* slot_ptr)
     return slot_val;
 }
 
+// Pack idx of input, or with ADD of input + other: each element added in
+// fp32 and rounded to T, the bits of materializing input + other first (as
+// torch adds 2-byte floats), so the all-reduce of the sum keeps the bits of
+// all_reduce(input + other).
+template <bool ADD, typename T, typename P>
+DINLINE P lamportLoadPack(const P* __restrict__ input, const P* __restrict__ other, int64_t idx)
+{
+    P x = input[idx];
+    if constexpr(ADD)
+    {
+        constexpr int n = sizeof(P) / sizeof(T);
+        const P y       = other[idx];
+#pragma unroll
+        for(int j = 0; j < n; ++j)
+            x[j] = downcast_s<T>(upcast_s(x[j]) + upcast_s(y[j]));
+    }
+    return x;
+}
+
 /*
  * One-shot: wave w loads the block's packs, pushes them into slot[rank] of the
  * inbox of rank peer = (rank + w) % ngpus, polls slot[peer] of its own inbox
  * and puts what it got into LDS by source rank. Wave 0 puts its own packs
  * there. After one __syncthreads wave 0 sums in rank order and writes the
- * output while the other waves re-arm their slot.
+ * output while the other waves re-arm their slot. The output is T, or with
+ * OutT = fp32 the sum as it is, not rounded.
  */
-template <typename T, int ngpus>
+template <typename T, int ngpus, bool ADD = false, typename OutT = T>
 __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceWaveSplit(
     const T* __restrict__ input,
-    T* __restrict__ result,
+    const T* __restrict__ other, // ADD: all-reduce input + other, else unused
+    OutT* __restrict__ result,
     LamportPeers peers,
     uint32_t* __restrict__ round_counter, // [kLamportMaxBlocks], rank-local
     int rank,
     int num_packs) // 16B packs in the message
 {
     static_assert(sizeof(T) == 2, "sentinel 0xffff is only defined for 2-byte dtypes");
+    static_assert(std::is_same_v<OutT, T> || (std::is_same_v<OutT, opus::fp32_t> && !ADD),
+                  "the output is T, or fp32 without ADD");
     constexpr int pack_size        = 16 / sizeof(T);
     constexpr int64_t buffer_packs = (int64_t)ngpus * kLamportMaxPacks;
     using P        = typename opus::vector_t<T, pack_size>;
     using A        = typename opus::vector_t<opus::fp32_t, pack_size>;
+    using O        = typename opus::vector_t<OutT, pack_size>;
     using ui32x4_t = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
     union pack
     {
@@ -4567,7 +4609,8 @@ __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceW
     {
         // every wave loads the same packs, the repeats mostly hit the cache
         pack pack_val;
-        pack_val.data = *(reinterpret_cast<const P*>(input) + pack_id);
+        pack_val.data = lamportLoadPack<ADD, T>(
+            reinterpret_cast<const P*>(input), reinterpret_cast<const P*>(other), pack_id);
 #pragma unroll
         for(int j = 0; j < 4; ++j)
             pack_val.i[j] = lamportCanonicalize(pack_val.i[j]);
@@ -4602,11 +4645,11 @@ __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceW
             for(int j = 0; j < pack_size; ++j)
                 acc[j] = i == 0 ? upcast_s(rank_data[j]) : acc[j] + upcast_s(rank_data[j]);
         }
-        P out_val;
+        O out_val;
 #pragma unroll
         for(int j = 0; j < pack_size; ++j)
-            out_val[j] = downcast_s<T>(acc[j]);
-        *(reinterpret_cast<P*>(result) + pack_id) = out_val;
+            out_val[j] = downcast_s<OutT>(acc[j]);
+        *(reinterpret_cast<O*>(result) + pack_id) = out_val;
     }
 
     if(threadIdx.x == 0)
@@ -4632,9 +4675,10 @@ __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceW
  * sent everything of round c-1, so the peer's re-arm at the end of round c is
  * still safe.
  */
-template <typename T, int ngpus>
+template <typename T, int ngpus, bool ADD = false>
 __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceTwoShotWaveSplit(
     const T* __restrict__ input,
+    const T* __restrict__ other, // ADD: all-reduce input + other, else unused
     T* __restrict__ result,
     LamportPeers peers,
     uint32_t* __restrict__ round_counter, // [lamportTwoShotMaxBlocks(ngpus)], rank-local
@@ -4681,7 +4725,9 @@ __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceT
     if(is_active)
     {
         pack pack_val;
-        pack_val.data = *(reinterpret_cast<const P*>(input) + (int64_t)peer * part + pos);
+        pack_val.data = lamportLoadPack<ADD, T>(reinterpret_cast<const P*>(input),
+                                                reinterpret_cast<const P*>(other),
+                                                (int64_t)peer * part + pos);
 #pragma unroll
         for(int j = 0; j < 4; ++j)
             pack_val.i[j] = lamportCanonicalize(pack_val.i[j]);
@@ -4775,8 +4821,11 @@ struct LamportState
     static constexpr int64_t twoShotMaxBytes() { return kLamportTwoShotMaxBytes; }
 
     // the message must be whole 16B packs, at most oneShotMaxBytes()
-    template <typename T>
-    void runOneShot(hipStream_t stream, const T* input, T* output, int64_t numel)
+    // other: all-reduce input + other (same numel), nullptr for input alone
+    // OutT: T, or fp32 for the sum as it is (not rounded), which takes no other
+    template <typename T, typename OutT = T>
+    void runOneShot(
+        hipStream_t stream, const T* input, OutT* output, int64_t numel, const T* other = nullptr)
     {
         const int64_t bytes     = numel * (int64_t)sizeof(T);
         const int64_t num_packs = bytes / 16;
@@ -4784,16 +4833,19 @@ struct LamportState
             throw std::runtime_error("lamport one-shot: " + std::to_string(bytes) +
                                      "B is not whole 16B packs within " +
                                      std::to_string(oneShotMaxBytes()) + "B");
+        if(!std::is_same_v<OutT, T> && other != nullptr)
+            throw std::runtime_error("lamport one-shot: an fp32 output takes no other");
         if(num_packs == 0)
             return;
         const int num_blocks = (int)((num_packs + kLamportWaveSize - 1) / kLamportWaveSize);
-        launch<T>(true, stream, input, output, num_blocks, (int)num_packs);
+        launch<T>(true, stream, input, other, output, num_blocks, (int)num_packs);
     }
 
     // the message must split into world_size chunks of whole 16B packs, at
     // most twoShotMaxBytes()
     template <typename T>
-    void runTwoShot(hipStream_t stream, const T* input, T* output, int64_t numel)
+    void runTwoShot(
+        hipStream_t stream, const T* input, T* output, int64_t numel, const T* other = nullptr)
     {
         const int64_t bytes = numel * (int64_t)sizeof(T);
         const int64_t part  = bytes / 16 / world_size;
@@ -4805,28 +4857,43 @@ struct LamportState
         if(part == 0)
             return;
         const int num_blocks = (int)((part + kLamportWaveSize - 1) / kLamportWaveSize);
-        launch<T>(false, stream, input, output, num_blocks, (int)part);
+        launch<T>(false, stream, input, other, output, num_blocks, (int)part);
     }
 
     private:
-    template <typename T>
+    // An fp32 output (OutT != T) is the one-shot's alone: no two-shot, no other.
+    template <typename T, typename OutT>
     void launch(bool is_one_shot,
                 hipStream_t stream,
                 const T* input,
-                T* output,
+                const T* other,
+                OutT* output,
                 int num_blocks,
                 int count)
     {
-#define LAUNCH_LAMPORT(NGPUS)                                                           \
-    case NGPUS:                                                                         \
-        if(is_one_shot)                                                                 \
-            lamportAllReduceWaveSplit<T, NGPUS>                                         \
-                <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(                  \
-                    input, output, one_shot_peers, d_one_shot_round, rank, count);      \
-        else                                                                            \
-            lamportAllReduceTwoShotWaveSplit<T, NGPUS>                                  \
-                <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(                  \
-                    input, output, two_shot_peers, d_two_shot_round, rank, count);      \
+#define LAUNCH_LAMPORT_KERNELS(NGPUS, ADD)                                            \
+    if(is_one_shot)                                                                   \
+        lamportAllReduceWaveSplit<T, NGPUS, ADD, OutT>                                \
+            <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(                    \
+                input, other, output, one_shot_peers, d_one_shot_round, rank, count); \
+    else if constexpr(std::is_same_v<OutT, T>)                                        \
+        lamportAllReduceTwoShotWaveSplit<T, NGPUS, ADD>                               \
+            <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(                    \
+                input, other, output, two_shot_peers, d_two_shot_round, rank, count);
+#define LAUNCH_LAMPORT(NGPUS)                    \
+    case NGPUS:                                  \
+        if constexpr(!std::is_same_v<OutT, T>)   \
+        {                                        \
+            LAUNCH_LAMPORT_KERNELS(NGPUS, false) \
+        }                                        \
+        else if(other != nullptr)                \
+        {                                        \
+            LAUNCH_LAMPORT_KERNELS(NGPUS, true)  \
+        }                                        \
+        else                                     \
+        {                                        \
+            LAUNCH_LAMPORT_KERNELS(NGPUS, false) \
+        }                                        \
         break;
 
         switch(world_size)
@@ -4839,6 +4906,7 @@ struct LamportState
                                      std::to_string(world_size));
         }
 #undef LAUNCH_LAMPORT
+#undef LAUNCH_LAMPORT_KERNELS
     }
 };
 
@@ -5565,10 +5633,11 @@ class CustomAllreduce
     // elements, none keeps the original dispatch. Every rank must get the same
     // answer, so it depends only on the message and the group.
     //
-    // Ranges come from CUDA-graph sweeps (test_custom_allreduce_lamport.py,
-    // bf16, H 7168 / 8192, registered and copy-in capture) on MI308X (gfx942)
-    // and MI350X (gfx950). One set of ranges serves both archs, bounded by
-    // gfx950, where the original dispatch catches up on large messages:
+    // Ranges come from CUDA-graph sweeps (the lamport suite of
+    // test_custom_allreduce.py --full; bf16, H 7168 / 8192, registered and
+    // copy-in capture) on MI308X (gfx942) and MI350X (gfx950). One set of
+    // ranges serves both archs, bounded by gfx950, where the original
+    // dispatch catches up on large messages:
     //   TP2        one-shot up to 128KB (8 tokens), two-shot up to 2MB
     //   TP4 / TP8  one-shot up to 64KB (4 tokens),  two-shot up to 1MB
     // Registered input, lamport over the original dispatch inside the ranges:
@@ -5579,7 +5648,8 @@ class CustomAllreduce
     // so up to 64MB (TP8 down to 0.90x), so it runs there. Two-shot was still
     // 1.01-1.27x faster above these caps on gfx942; that gain is given up.
     // The forced kernels (lamportAllReduce) take up to oneShotMaxBytes()
-    // (640KB) and twoShotMaxBytes() (2MB), for the sweeps.
+    // (640KB) and twoShotMaxBytes() (2MB), for the sweeps; the one-shot also
+    // serves custom_all_reduce(out_dtype=torch.float32).
     LamportKernel lamportKernel(int64_t numel) const
     {
         if(!lamport_)
@@ -5620,16 +5690,30 @@ class CustomAllreduce
         return ll_bs || ll128_bs;
     }
 
-    // Runs one lamport kernel; LamportKernel::none does nothing.
-    template <typename T>
-    void runLamport(hipStream_t stream, const T* input, T* output, int64_t numel, LamportKernel kernel)
+    // Runs one lamport kernel; LamportKernel::none does nothing. With other
+    // (numel elements too) it all-reduces input + other, adding as it loads
+    // (lamportLoadPack), bit for bit all-reducing the materialized sum. OutT is
+    // T, or fp32 for the one-shot's sum as it is, not rounded.
+    template <typename T, typename OutT = T>
+    void runLamport(hipStream_t stream,
+                    const T* input,
+                    OutT* output,
+                    int64_t numel,
+                    LamportKernel kernel,
+                    const T* other = nullptr)
     {
         if(kernel != LamportKernel::none && !lamport_)
             throw std::runtime_error("runLamport: initLamport was not called");
         if(kernel == LamportKernel::one_shot)
-            lamport_->runOneShot<T>(stream, input, output, numel);
+            lamport_->runOneShot<T, OutT>(stream, input, output, numel, other);
         else if(kernel == LamportKernel::two_shot)
-            lamport_->runTwoShot<T>(stream, input, output, numel);
+        {
+            if constexpr(std::is_same_v<OutT, T>)
+                lamport_->runTwoShot<T>(stream, input, output, numel, other);
+            else
+                throw std::runtime_error(
+                    "lamport all-reduce: an fp32 output runs on the one-shot (kernel 1) only");
+        }
     }
 
     template <typename T>

@@ -115,7 +115,7 @@ def gemm_afp4wfp4_fake_tensor(
     return_y_pp = num_ksplit > 1 and skip_reduce
     if return_y_pp:
         if _USE_GEMM_SPLITK_BF16:
-            y_pp = torch.empty((num_ksplit, M, N), dtype=y.dtype, device=x.device)
+            y_pp = torch.empty((num_ksplit, M, N), dtype=dtype, device=x.device)
         else:
             y_pp = torch.empty((num_ksplit, M, N), dtype=torch.float32, device=x.device)
         return y_pp
@@ -393,10 +393,6 @@ def gemm_afp4wfp4_preshuffled_scales(
     w = w.T
 
     assert M >= 32, f"M >= 32 is required, but got {M=}"
-    # The shuffled scale mask keeps only valid k-groups for whole 256-element k-chunks.
-    assert (
-        2 * K % 256 == 0
-    ), f"preshuffled scales require K % 256 == 0 (K//32 a multiple of 8), got K={2 * K}"
 
     if y is None:
         y = torch.empty((M, N), dtype=dtype, device=x.device)
@@ -662,7 +658,9 @@ def gemm_afp4wfp4_preshuffle(
 
         if _USE_GEMM_SPLITK_BF16:
             y_pp = torch.empty(
-                (config["NUM_KSPLIT"], M, N), dtype=y.dtype, device=x_fp4.device
+                (config["NUM_KSPLIT"], M, N),
+                dtype=y.dtype if y is not None else dtype,
+                device=x_fp4.device,
             )
         else:
             y_pp = torch.empty(

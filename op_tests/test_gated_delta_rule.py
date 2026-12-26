@@ -4,6 +4,7 @@ import argparse
 import importlib
 import itertools
 import os
+import sys
 
 os.environ.setdefault("AITER_TRITON_ONLY", "1")
 os.environ.setdefault("AITER_USE_SYSTEM_TRITON", "1")
@@ -45,6 +46,13 @@ from aiter.ops.triton.gated_delta_net import (
     fused_recurrent_gated_delta_rule,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
+
+# CI runs this file as a script, which puts only op_tests/ on sys.path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from op_tests.triton_tests.utils.gated_delta_rule_ref import (
+    recurrent_gated_delta_rule_ref,
+)
 
 SUPPORTED_GFX = ("gfx942", "gfx950", "gfx1200", "gfx1201", "gfx1250")
 
@@ -136,43 +144,6 @@ def test_solve_tril_recompute_auto_dispatch_is_backward_compatible(
 def test_solve_tril_recompute_rejects_unknown_execution_mode() -> None:
     with pytest.raises(ValueError, match="execution_mode"):
         fused_solve_module._should_use_split_path("invalid", 128, False)
-
-
-def recurrent_gated_delta_rule_ref(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-    g: torch.Tensor,
-    scale: float | None = None,
-    initial_state: torch.Tensor = None,
-    output_final_state: bool = False,
-):
-    q, k, v, beta, g = (
-        x.transpose(1, 2).contiguous().to(torch.float32) for x in [q, k, v, beta, g]
-    )
-    B, H, T, K, V = *k.shape, v.shape[-1]
-    o = torch.zeros(B, H, T, V).to(v)
-    h = torch.zeros(B, H, K, V).to(v)
-    if initial_state is not None:
-        h = initial_state
-    if scale is None:
-        scale = 1 / (q.shape[-1] ** 0.5)
-    q = q * scale
-    for i in range(T):
-        b_q = q[:, :, i]
-        b_k = k[:, :, i]
-        b_v = v[:, :, i].clone()
-        h = h.clone() * g[:, :, i].exp()[..., None, None]
-        b_beta = beta[:, :, i]
-        b_v = b_v - (h.clone() * b_k[..., None]).sum(-2)
-        b_v = b_v * b_beta[..., None]
-        h = h.clone() + b_k.unsqueeze(-1) * b_v.unsqueeze(-2)
-        o[:, :, i] = torch.einsum("bhd,bhdm->bhm", b_q, h)
-    if not output_final_state:
-        h = None
-    o = o.transpose(1, 2).contiguous()
-    return o, h
 
 
 def chunk_gated_delta_rule_ref(
@@ -1664,6 +1635,60 @@ def test_chunk_fwd_h_beyond_int32_chunk_offsets(seqlens):
         for i in range(base, base + -(-seqlen // BT)):
             assert torch.equal(h[0, i], want), f"chunk {i} of sequence {s}"
         base += -(-seqlen // BT)
+
+
+@pytest.mark.skipif(not IS_AMD, reason="HIP backend requires an AMD device")
+@pytest.mark.parametrize("gate", ["g", "gk"])
+def test_chunk_fwd_h_hip_repeatable(gate):
+    """Identical HIP K5 calls must return bitwise identical h, v_new and final state.
+
+    The batch has sequences with and without a partial last chunk, tail-only
+    sequences and exact chunks, so every reuse of the kernel's shared-memory
+    panels runs. BV is fixed so that the launch does not depend on the device.
+    The GDN (``g``) and KDA (``gk``) paths share the synchronized code.
+
+    Without the barriers this fails on gfx950. On gfx942 (MI300X) it passed
+    without them too: the race showed there only with a wave delayed.
+    """
+    from aiter.ops.triton._triton_kernels.gated_delta_net.utils import (
+        chunk_local_cumsum,
+    )
+
+    torch.manual_seed(42)
+    seqlens = [5000, 64, 1, 3000, 333, 63, 65, 4096, 2048, 8192, 1024, 64, 640]
+    H, Hg, D = 24, 8, 128
+    T = sum(seqlens)
+    cu_seqlens = torch.tensor(
+        [0, *itertools.accumulate(seqlens)], device=device, dtype=torch.long
+    )
+    k = F.normalize(torch.randn(1, T, Hg, D, device=device), dim=-1).to(torch.bfloat16)
+    w = (0.05 * torch.randn(1, H, T, D, device=device)).to(torch.bfloat16)
+    u = (0.5 * torch.randn(1, H, T, D, device=device)).to(torch.bfloat16)
+    decay_shape = (1, T, H) if gate == "g" else (1, T, H, D)
+    decay = chunk_local_cumsum(
+        -0.1 * F.softplus(torch.randn(*decay_shape, device=device)),
+        chunk_size=64,
+        cu_seqlens=cu_seqlens,
+    )
+    gates = {"g": decay} if gate == "g" else {"gk": decay[0]}
+    initial_state = 0.5 * torch.randn(len(seqlens), H, D, D, device=device)
+
+    def run():
+        return chunk_gated_delta_rule_fwd_h_hip_fn(
+            k=k,
+            w=w,
+            u=u,
+            **gates,
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            selected_bv=16,
+        )
+
+    first = run()
+    for i in range(1, 10):
+        for name, a, b in zip(("h", "v_new", "final_state"), first, run()):
+            assert torch.equal(a, b), f"{name} of call {i} differs from call 0"
 
 
 @pytest.mark.parametrize(
