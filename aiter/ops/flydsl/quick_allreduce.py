@@ -41,7 +41,14 @@ from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from .allreduce_policy import (
     AG_CODECS,
-    MAX_PAYLOAD_BYTES,
+    DEFAULT_MESH_KNOBS,
+    HANDSHAKES,
+    HIER_CODECS,
+    HIER_LOCAL_SCHEDULES,
+    HIER_SUPER_TILES,
+    HIER_X_CODEC,
+    INBOX_MEMORY_MODES,
+    LAMPORT_SUPER_TILES,
     MESH_CODECS,
     MIN_BATCH_BLOCKS,
     PAD_MASK_MAX_BYTES,
@@ -50,6 +57,8 @@ from .allreduce_policy import (
     RS_CODECS,
     SUPER_TILES,
     FusedTwoShotRung,
+    HierRung,
+    MeshKnobs,
     NoPolicyError,
     TwoShotRung,
     Window,
@@ -59,7 +68,9 @@ from .allreduce_policy import (
     fused_pull_ladder,
     fused_qr_row_atoms,
     fused_ring_st_ladder,
+    hier_st_ladder,
     mesh_st_ladder,
+    mesh_super_tiles,
     quantized_floor,
     resolve_fused_policy,
     resolve_link,
@@ -68,19 +79,23 @@ from .allreduce_policy import (
 )
 from .comm_collectives_host_shared import (
     _cuda_index,
-    _launch_artifacts,
     _StEngine,
     _validate_ipc_process_group,
     check_build_outside_capture,
     check_fused_aliasing,
     check_launch_outside_capture,
     check_payload,
-    check_tensors,
+    check_resident_grid,
     check_world_size,
+    clamp_grid_cap,
+    grid_is_resident,
+    inbox_bytes_of,
     kernel_symbol,
+    load_launcher,
     payload_probes,
-    preload_launcher,
+    probe_peer_topology,
     require_arch,
+    resident_waves_per_eu,
     resolve_inbox_flags,
 )
 from .kernels.comm.quick_allreduce_fusions import (
@@ -90,12 +105,13 @@ from .kernels.comm.quick_allreduce_fusions import (
     quick_reduce_row_block_for,
     quick_reduce_row_block_options,
 )
+from .kernels.comm.quick_allreduce_hier import (
+    check_groups,
+    hier_lds_bytes,
+    make_quick_allreduce_hier_kernel,
+)
 from .kernels.comm.quick_allreduce_mesh import (
     DEFAULT_DIVISOR,
-    MODE_AG,
-    MODE_AR,
-    MODE_RS,
-    clamp_grid_cap,
     make_quick_allreduce_mesh_kernel,
     mesh_fanout_fits,
     mesh_lds_bytes,
@@ -105,7 +121,6 @@ from .kernels.comm.quick_allreduce_ring import (
 )
 from .kernels.comm.transport import (
     ATOMS,
-    BLOCK,
     WAVE,
     WORLD,
     has_release_fence,
@@ -113,6 +128,47 @@ from .kernels.comm.transport import (
 from .kernels.tensor_shim import _run_compiled
 
 logger = logging.getLogger("aiter")
+
+
+LAMPORT_ONLY_SUPER_TILES = tuple(
+    st for st in LAMPORT_SUPER_TILES if st not in SUPER_TILES
+)
+
+
+def _pin_handshake(rung, handshake):
+    """*rung* on *handshake*, in the plain and the fused engine alike.
+
+    The mesh knobs and the mesh's Lamport-only super-tiles
+    (``LAMPORT_SUPER_TILES`` minus ``SUPER_TILES``: 2 and 4, which no other
+    schedule has) need the Lamport handshake. Pinning another one resets a
+    tuned rung to the default knobs and a super-tile it cannot build to 1, and
+    says so.
+    """
+    if handshake == "lamport":
+        return dataclasses.replace(rung, handshake=handshake)
+    super_tile = rung.super_tile
+    if super_tile in LAMPORT_ONLY_SUPER_TILES:
+        logger.info(
+            "handshake=%r resets super_tile=%d of the rung from %d B to 1",
+            handshake,
+            super_tile,
+            rung.min_bytes,
+        )
+        super_tile = 1
+    if not rung.knobs.is_default():
+        logger.info(
+            "handshake=%r drops the mesh knobs %s of the rung from %d B",
+            handshake,
+            rung.knobs,
+            rung.min_bytes,
+        )
+    return dataclasses.replace(
+        rung,
+        handshake=handshake,
+        super_tile=super_tile,
+        knobs=DEFAULT_MESH_KNOBS,
+    )
+
 
 # The sum is restored in fp16 before the bf16 store, by scaling each group's
 # dequant step (group scale * 1/bias) by the divisor. With the E5M2 group
@@ -170,6 +226,13 @@ class _Algorithm:
     # bound the persistent grid by LDS residency as well as by VGPRs; None
     # when the VGPR table is the tighter bound for every codec.
     lds_bytes: Callable[[int, int, str], int] | None = None
+    # Whether ``build`` takes ``knobs`` (``MeshKnobs``) and ``lds_bytes`` the
+    # ``lds_bufs=`` keyword: the mesh does, the ring takes only the defaults.
+    has_knobs: bool = False
+    # Whether the schedule needs the host split into socket groups (the
+    # hierarchical one): its build then takes ``groups``, ``x_codec``,
+    # ``local_ag``, and its ladder holds ``HierRung``s.
+    hierarchical: bool = False
 
 
 def _build_mesh(
@@ -187,7 +250,8 @@ def _build_mesh(
     h_pad=None,
     mxfp4=False,
     low_latency=False,
-    mode=MODE_AR,
+    handshake="flag",
+    knobs=DEFAULT_MESH_KNOBS,
 ):
     if rs_codec != ag_codec:
         raise ValueError(
@@ -207,8 +271,13 @@ def _build_mesh(
         h_pad=h_pad,
         mxfp4=mxfp4,
         low_latency=low_latency,
-        mode=mode,
+        handshake=handshake,
+        knobs=knobs,
     )
+
+
+def _no_fused_ladder(*, world_size, link, arch=None, hidden=None):
+    raise NoPolicyError("the hierarchical all-reduce has no fused build")
 
 
 def _no_ladder(**_):
@@ -228,6 +297,7 @@ ALGORITHMS = {
         has_divisor=True,
         single_codec=True,
         lds_bytes=mesh_lds_bytes,
+        has_knobs=True,
     ),
     "ring": _Algorithm(
         name="ring",
@@ -237,6 +307,16 @@ ALGORITHMS = {
         ag_codecs=AG_CODECS,
         st_ladder=ring_st_ladder,
         fused_st_ladder=fused_ring_st_ladder,
+    ),
+    "hier": _Algorithm(
+        name="hier",
+        build=make_quick_allreduce_hier_kernel,
+        super_tiles=HIER_SUPER_TILES,
+        rs_codecs=HIER_CODECS,
+        ag_codecs=HIER_CODECS,
+        st_ladder=hier_st_ladder,
+        fused_st_ladder=_no_fused_ladder,
+        hierarchical=True,
     ),
     "pull": _Algorithm(
         name="pull",
@@ -293,6 +373,60 @@ def _resolve_codecs(algo, world_size, rs_codec, ag_codec):
     return resolved_rs, resolved_ag
 
 
+def _as_hier_rung(rung: TwoShotRung, local_ag) -> HierRung:
+    """*rung* as a ``HierRung``. A plain ``TwoShotRung`` runs the mesh on both
+    local laps at the default codecs, on the Lamport handshake, the only one
+    the hierarchical kernel has; *local_ag*, when not None, replaces the
+    rung's all-gather schedule."""
+    if not isinstance(rung, HierRung):
+        rung = HierRung(
+            min_bytes=rung.min_bytes,
+            super_tile=rung.super_tile,
+            grid_cap=rung.grid_cap,
+            block=rung.block,
+            knobs=rung.knobs,
+        )
+    return dataclasses.replace(rung, local_ag=local_ag or rung.local_ag)
+
+
+def _engine_sort_key(key: tuple) -> tuple:
+    """A total order on engine keys that every rank computes alike: ``None``
+    sorts as ``""`` and ``MeshKnobs`` by its string form."""
+    return tuple(
+        "" if v is None else str(v) if isinstance(v, MeshKnobs) else v for v in key
+    )
+
+
+def _hier_codecs(requested, rung: HierRung, group_size: int):
+    """``(rs, x, ag)`` codecs of the engine for *rung*: the caller's
+    *requested* ``(rs, x, ag)``, else the rung's, else the defaults
+    (``HierRung``)."""
+    rs, x, ag = requested
+    return (
+        rs or rung.rs_codec or default_codecs("mesh", group_size)[0],
+        x or rung.x_codec or HIER_X_CODEC,
+        ag or rung.ag_codec or default_codecs(rung.local_ag, group_size)[1],
+    )
+
+
+def _check_inbox_agrees(resolved_inbox: str, group) -> None:
+    """Raise unless every rank in *group* resolved the same inbox memory.
+
+    The Lamport inbox holds 3 or 4 buffers (2 or 3 on the ring) by this memory
+    type, so a rank that resolved another one would lay its slots out
+    differently from its peers.
+    """
+    memory_id = INBOX_MEMORY_MODES.index(resolved_inbox)
+    bounds = torch.tensor([memory_id, -memory_id], dtype=torch.int64)
+    dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=group)
+    if int(bounds[0]) != -int(bounds[1]):
+        raise ValueError(
+            f"the ranks resolved different inbox memory (this rank: "
+            f"{resolved_inbox!r}); set inbox_memory or the link environment "
+            f"the same on every rank"
+        )
+
+
 def batches_publishes(inbox_memory: str, algorithm: str, link: str) -> bool:
     """Whether ``FlyQuickAllReduce`` batches publishes into super-tiles.
 
@@ -301,27 +435,6 @@ def batches_publishes(inbox_memory: str, algorithm: str, link: str) -> bool:
     handshake that is a PCIe round trip whether or not a writeback precedes it.
     """
     return has_release_fence(inbox_memory) or (algorithm == "ring" and link == "pcie")
-
-
-def _check_sp_residency(launch, grid: int, cu_count: int) -> None:
-    """Raise unless a *grid*-block launch of *launch* can have every workgroup
-    resident at once on *cu_count* CUs.
-
-    The single-phase kernels are persistent and spin on their peers' flags, so
-    a block that is still queued while the resident ones wait on it deadlocks
-    the launch. The limit is the occupancy HIP reports for the compiled kernel
-    (``max_blocks_per_cu`` of its artifact, read once it is built), not the
-    all-reduce's measured table.
-    """
-    need = -(-grid // cu_count)
-    for artifact in _launch_artifacts(launch):
-        fits = artifact.max_blocks_per_cu()
-        if fits < need:
-            raise RuntimeError(
-                f"{kernel_symbol(launch)} fits {fits} workgroups per CU, but a "
-                f"grid of {grid} blocks on {cu_count} CUs needs {need}: its "
-                "persistent blocks would wait on peers that are not resident"
-            )
 
 
 class FlyQuickAllReduce:
@@ -337,6 +450,17 @@ class FlyQuickAllReduce:
     * ``"ring"``: ``2(N-1)`` hops, each a single contiguous run into exactly
       one peer's inbox. Same wire volume (``2(N-1)/N`` of the payload), traded
       for per-destination locality. Optimal for large messages on PCIe.
+    * ``"hier"``: for hosts whose ranks split into two uniform groups (the
+      CPU sockets of a two-socket PCIe host). A reduce-scatter inside each
+      group, an exchange between partner ranks of the two groups, and an
+      all-gather inside each group; only the exchange crosses groups.
+      ``groups`` gives the split; by default it is detected from the KFD
+      topology (``probe_peer_topology``), and a host that does not split
+      raises. ``x_codec`` is the wire format of the exchange. Each rung of
+      the ladder (``HierRung``) picks the mesh or the ring for the local
+      all-gather, and its codecs; ``local_ag`` pins the all-gather's schedule,
+      and ``rs_codec``, ``x_codec`` and ``ag_codec`` one codec, on every
+      rung. It runs the Lamport handshake only.
 
     ``rs_codec`` and ``ag_codec`` are the wire formats of the ring's two laps.
     The reduce-scatter lap requantizes ``N-1`` times and it defaults to ``"int6"``
@@ -363,31 +487,17 @@ class FlyQuickAllReduce:
     tests that run other configurations. Both schedules specialise their
     binary to this rank, so the JIT symbol carries an ``_r<n>_`` field.
 
-    Every launch, and every replay of a CUDA graph that captured one, of any
-    mode (``allreduce``, ``reduce_scatter``, ``all_gather``) must run in one
-    serialized device order on each rank. Launches through the same engine
-    share its inbox slots and colors: the single-phase modes use the
-    ``super_tile=1`` engine at the default block, and the all-reduce uses it
-    for the sizes whose rung selects it (or falls back to it). Launches in
-    flight at once can read each other's payloads; one order for all launches
-    is the rule that holds for every ladder. The same host call order on every
-    rank is not enough when the calls sit on independent streams; a switch of
-    stream needs an event dependency (``wait_event`` / ``wait_stream``).
+    ``handshake`` is how a receiver learns that a packet has landed:
+    ``"flag"``, a colour written after the drained payload, or ``"lamport"``,
+    the packet words themselves against a sentinel (see
+    ``allreduce_policy.HANDSHAKES``). ``None`` (default) takes the ladder's
+    (``TwoShotRung.handshake``); a value replaces it on every rung.
 
-    Every method that takes ``stream`` (``allreduce``, ``reduce_scatter``,
-    ``all_gather``) follows these call rules:
-
-    * ``stream=None`` uses the current PyTorch stream on this device.
-    * The call returns once its work is enqueued on the stream. Every tensor
-      it takes must stay allocated until that work has finished, and for a
-      call captured in a CUDA graph until the graph's last replay; ``out`` is
-      not valid, and ``inp`` must not be modified, before then. A tensor that
-      another stream produces or consumes needs an event dependency, as with
-      any kernel.
-    * ``inp`` and ``out`` must be torch tensors, bf16, on this rank's CUDA
-      device, contiguous and 16-byte aligned (``check_tensors``), and must not
-      overlap. Their sizes are checked per method: ``check_payload`` for the
-      all-reduce, ``_check_sp_payload`` for the single-phase modes.
+    ``payload_range=(lo, hi)`` is the payload bytes (inclusive) the caller
+    routes to this object, a dispatcher's policy window. Only the engines
+    those payloads select are built, so a rung outside the window holds no
+    inbox, and ``allreduce`` refuses a payload outside it. ``None`` (default)
+    builds every rung of the ladder and its ST=1 fallback.
     """
 
     def __init__(
@@ -404,8 +514,17 @@ class FlyQuickAllReduce:
         ag_codec: str | None = None,
         link: str | None = None,
         ladder: tuple[TwoShotRung, ...] | None = None,
+        handshake: str | None = None,
+        x_codec: str | None = None,
+        groups=None,
+        local_ag: str | None = None,
+        payload_range: tuple[int, int] | None = None,
     ):
         check_world_size(world_size)
+        if handshake is not None and handshake not in HANDSHAKES:
+            raise ValueError(
+                f"handshake must be one of {HANDSHAKES}, got {handshake!r}"
+            )
         if algorithm not in ALGORITHMS:
             raise ValueError(
                 f"algorithm must be one of {tuple(ALGORITHMS)}, got {algorithm!r}"
@@ -416,19 +535,82 @@ class FlyQuickAllReduce:
                 f"algorithm={algorithm!r} is fused-only: use FlyQuickAllReduceRMSNorm"
             )
         link = resolve_link(link)
+        # A hierarchical engine resolves its codecs per rung; the request is
+        # kept for that.
+        requested_codecs = (rs_codec, x_codec, ag_codec)
         rs_codec, ag_codec = _resolve_codecs(algo, int(world_size), rs_codec, ag_codec)
+        if not algo.hierarchical and any(
+            v is not None for v in (x_codec, groups, local_ag)
+        ):
+            raise ValueError(
+                "x_codec, groups and local_ag are for algorithm='hier' only"
+            )
+        if local_ag is not None and local_ag not in HIER_LOCAL_SCHEDULES:
+            raise ValueError(
+                f"local_ag must be one of {HIER_LOCAL_SCHEDULES}, got {local_ag!r}"
+            )
         _validate_ipc_process_group(
             group, rank=int(rank), world_size=world_size, owner="FlyQuickAllReduce"
         )
         arch = require_arch(owner="FlyQuickAllReduce")
+        self._device_index = _cuda_index(device, owner="FlyQuickAllReduce")
+        # The hierarchical schedule's extra build arguments.
+        build_kw = {}
+        self.x_codec = None
+        self.groups = None
+        self.local_ag = None
+        if algo.hierarchical:
+            if x_codec is not None and x_codec not in HIER_CODECS:
+                raise ValueError(
+                    f"x_codec must be one of {HIER_CODECS}, got {x_codec!r}"
+                )
+            if groups is None:
+                topo = probe_peer_topology(
+                    group,
+                    rank=int(rank),
+                    world_size=int(world_size),
+                    device_index=self._device_index,
+                )
+                if len(topo.groups) != 2:
+                    raise ValueError(
+                        f"algorithm='hier' needs the ranks to split into two "
+                        f"uniform groups; the topology ({topo.source}) gives "
+                        f"{topo.groups}"
+                    )
+                groups = topo.groups
+            groups = check_groups(groups, int(world_size))
+            self.groups = groups
+            build_kw = {"groups": groups}
         if ladder is None:
             ladder = algo.st_ladder(world_size=world_size, link=link, arch=arch)
         if not ladder:
             raise ValueError("ladder must have at least one rung")
+        if handshake is None:
+            named = {r.handshake for r in ladder}
+            if len(named) != 1:
+                raise ValueError(
+                    f"every rung of a ladder must name one handshake, got {named}"
+                )
+            (handshake,) = named
+        if algo.hierarchical and handshake != "lamport":
+            raise ValueError(
+                f"algorithm={algorithm!r} runs the Lamport handshake only, got "
+                f"handshake={handshake!r}"
+            )
+        ladder = tuple(_pin_handshake(r, handshake) for r in ladder)
+        if not algo.has_knobs:
+            for r in ladder:
+                if not r.knobs.is_default():
+                    raise ValueError(
+                        f"algorithm={algorithm!r} takes no mesh tuning knobs, "
+                        f"got {str(r.knobs)!r}"
+                    )
+        if algo.hierarchical:
+            ladder = tuple(_as_hier_rung(r, local_ag) for r in ladder)
         inbox_flags, resolved_inbox = resolve_inbox_flags(
             inbox_memory, world_size, link
         )
-        self._device_index = _cuda_index(device, owner="FlyQuickAllReduce")
+        _check_inbox_agrees(resolved_inbox, group)
         self.group = group
         self.device = torch.device("cuda", self._device_index)
         self.rank = int(rank)
@@ -436,14 +618,14 @@ class FlyQuickAllReduce:
         self.link = link
         self.inbox_memory = resolved_inbox
         self.algorithm = algorithm
+        self.handshake = handshake
         self.rs_codec = rs_codec
         self.ag_codec = ag_codec
         self._algo = algo
         self._has_launched = False
-        cu_count = int(
+        cu_count = self._cu_count = int(
             torch.cuda.get_device_properties(self._device_index).multi_processor_count
         )
-        self._cu_count = cu_count
         lds_capacity = get_lds_capacity_bytes(arch)
 
         self._batch_publishes = batches_publishes(resolved_inbox, algorithm, link)
@@ -456,55 +638,121 @@ class FlyQuickAllReduce:
         if self.min_bytes < 0:
             raise ValueError(f"min_bytes must be non-negative, got {self.min_bytes}")
 
-        # Engines are built in a fixed order because each does its own IPC
-        # handle exchange, which is a collective -- ranks disagreeing on the
-        # order would deadlock.
-        caps = self._engine_caps(ladder)
+        # One engine per distinct ``engine_key`` -- ``(super_tile, block,
+        # knobs)``, and on a hierarchical rung ``(super_tile, block)`` plus its
+        # local schedules and codecs (``HierRung.engine_key``) -- keyed that way
+        # in ``_by_cfg``. Each key tail also gets an ST=1 engine: _pick_cfg
+        # falls back to it when a payload has fewer tiles than the chosen
+        # super-tile, and the fallback has to share the rung's block -- a
+        # different tile size would change the tile count it was picked for --
+        # and the rest of its key, so a tuned rung stays on its tuned kernel
+        # and a hierarchical one on its local schedules. Engines are built
+        # in a fixed order because each does its own IPC handle exchange, which
+        # is a collective -- ranks disagreeing on the order would deadlock.
+        #
+        # The rungs go in first so an ST=1 that the ladder *sites* keeps its own
+        # cap. Only then is the fallback filled in, and at the smallest cap
+        # among its rungs rather than at the global default: the fallback fires
+        # only when a payload has fewer tiles than the super-tile it would
+        # otherwise take, so ``_grid_x`` there is bounded by that super-tile
+        # (<= 32) with a release fence, and by the chosen rung's own cap without
+        # one -- under 128 either way. Seeding it with the 1216 default instead
+        # built a 194 MiB inbox to launch at most 32 blocks into, and did it on
+        # every object ever constructed.
+        #
+        # With a ``payload_range`` only the engines its payloads select are
+        # built (``_routed_keys``).
+        caps = {}
+        rungs = {}
+        for r in ladder:
+            caps.setdefault(r.engine_key, r.grid_cap)
+            rungs.setdefault(r.engine_key[1:], r)
+        for tail in {key[1:] for key in list(caps)}:
+            caps.setdefault(
+                (1, *tail), min(c for key, c in caps.items() if key[1:] == tail)
+            )
+        self._payload_range = None
+        if payload_range is not None:
+            lo, hi = (int(v) for v in payload_range)
+            self._payload_range = (lo, hi)
+            routed = self._routed_keys(ladder, lo, hi)
+            caps = {key: cap for key, cap in caps.items() if key in routed}
+            if not caps:
+                raise ValueError(
+                    f"payload_range {lo}..{hi} B holds no valid payload size"
+                )
         self._ladder = ladder
         self._by_cfg = {}
-        # Per engine, the arguments that rebuild its kernel.
-        self._build_kw = {}
-        # The single-phase builds ``_sp_launcher`` adds on first use, by mode.
-        self._sp_launch = {}
-        # Whether ``_sp_preflight`` last passed on every rank, which the
-        # single-phase launches require.
-        self._sp_ready = False
         try:
             with torch.cuda.device(self._device_index):
-                for key in sorted(caps):
-                    st, b = key
+                # Knobs sort by their string form, and a hierarchical key may
+                # hold None (a default codec) where another holds a name: the
+                # order only has to be a total one that every rank shares, which
+                # the collective setup below needs.
+                for key in sorted(caps, key=_engine_sort_key):
+                    st, b = key[0], key[1]
+                    rung = rungs[key[1:]]
+                    kn = rung.knobs
+                    eng_rs, eng_ag = rs_codec, ag_codec
+                    if algo.hierarchical:
+                        eng_rs, eng_x, eng_ag = _hier_codecs(
+                            requested_codecs, rung, len(self.groups[0])
+                        )
+                        build_kw.update(local_ag=rung.local_ag, x_codec=eng_x)
                     # A persistent kernel deadlocks if it launches more workgroups
                     # than fit, and the ranks have to agree on the number: take the
                     # minimum across the group so a heterogeneous node converges.
                     grid = clamp_grid_cap(
                         caps[key],
                         arch=arch,
-                        world_size=self.world_size,
+                        # The hierarchical kernel's registers are those of a
+                        # mesh over one group.
+                        world_size=(
+                            len(self.groups[0])
+                            if algo.hierarchical
+                            else self.world_size
+                        ),
                         super_tile=st,
                         cu_count=cu_count,
                         block=b,
+                        handshake=handshake,
+                        **({"codec": rs_codec} if algo.single_codec else {}),
                     )
+                    if algo.hierarchical:
+                        wg_lds = hier_lds_bytes(
+                            b,
+                            len(self.groups[0]),
+                            eng_rs,
+                            eng_x,
+                            eng_ag,
+                            rung.local_ag,
+                        )
+                        grid = min(grid, max(1, lds_capacity // wg_lds) * cu_count)
                     if algo.lds_bytes is not None:
                         # The VGPR table assumes INT4's rank-tile; a wider
                         # codec can run out of LDS first.
-                        wg_lds = algo.lds_bytes(b, self.world_size, rs_codec)
+                        wg_lds = algo.lds_bytes(
+                            b, self.world_size, rs_codec, lds_bufs=kn.lds_bufs
+                        )
                         grid = min(grid, max(1, lds_capacity // wg_lds) * cu_count)
                     shared_grid = torch.tensor(grid, dtype=torch.int64)
                     dist.all_reduce(shared_grid, op=dist.ReduceOp.MIN, group=group)
-                    self._build_kw[key] = {
-                        "world_size": self.world_size,
-                        "rank": self.rank,
-                        "super_tile": st,
-                        "grid": int(shared_grid.item()),
-                        "inbox_memory": resolved_inbox,
-                        "rs_codec": rs_codec,
-                        "ag_codec": ag_codec,
-                        "block": b,
-                    }
-                    spec = algo.build(**self._build_kw[key])
+                    spec = algo.build(
+                        world_size=self.world_size,
+                        rank=self.rank,
+                        super_tile=st,
+                        grid=int(shared_grid.item()),
+                        inbox_memory=resolved_inbox,
+                        rs_codec=eng_rs,
+                        ag_codec=eng_ag,
+                        block=b,
+                        handshake=handshake,
+                        **({"knobs": kn} if algo.has_knobs else {}),
+                        **build_kw,
+                    )
                     if spec["lds_bytes"] > lds_capacity:
                         raise ValueError(
-                            f"{algorithm} (rs_codec={rs_codec}, ag_codec={ag_codec}) "
+                            f"{algorithm} (rs_codec={eng_rs}, ag_codec={eng_ag}) "
                             f"at block={b} needs "
                             f"{spec['lds_bytes']} B of LDS, over the "
                             f"{lds_capacity} B {arch} has"
@@ -520,9 +768,16 @@ class FlyQuickAllReduce:
             self.close()
             raise
 
-        # The first rung's shape, reported as this object's own.
-        self.super_tile, self.block = ladder[0].super_tile, ladder[0].block
-        primary = self._by_cfg[(self.super_tile, self.block)]
+        # The first built rung's shape, reported as this object's own; on a
+        # hierarchical engine its codecs and local schedules too.
+        first = next(r for r in ladder if r.engine_key in self._by_cfg)
+        self.super_tile, self.block = first.super_tile, first.block
+        primary = self._by_cfg[first.engine_key]
+        if algo.hierarchical:
+            self.rs_codec = primary.spec["rs_codec"]
+            self.x_codec = primary.spec["x_codec"]
+            self.ag_codec = primary.spec["ag_codec"]
+            self.local_ag = first.local_ag
         self.buf_bytes = primary.buf_bytes
         self.lds_bytes = primary.lds_bytes
         self.tile_bytes = primary.tile_bytes
@@ -530,49 +785,35 @@ class FlyQuickAllReduce:
         self.rank_tile_bytes = primary.rank_tile_bytes
         self.wire_tile_bytes = primary.wire_tile_bytes
 
-    @staticmethod
-    def _engine_caps(ladder) -> dict[tuple[int, int], int]:
-        """The grid cap of each engine *ladder* needs, keyed
-        ``(super_tile, block)``.
-
-        One engine per distinct ``(super_tile, block)``, keyed that way in
-        ``_by_cfg``. Each ``block`` also gets an ST=1 engine: _pick_cfg falls
-        back to it when a payload has fewer tiles than the chosen super-tile,
-        and the fallback has to share the rung's block -- a different tile
-        size would change the tile count it was picked for.
-
-        The rungs go in first so an ST=1 that the ladder *sites* keeps its own
-        cap. Only then is the fallback filled in, and at the smallest cap
-        among its rungs rather than at the global default: the fallback fires
-        only when a payload has fewer tiles than the super-tile it would
-        otherwise take, so ``_grid_x`` there is bounded by that super-tile
-        (<= 32) with a release fence, and by the chosen rung's own cap without
-        one -- under 128 either way. Seeding it with the 1216 default instead
-        built a 194 MiB inbox to launch at most 32 blocks into, and did it on
-        every object ever constructed.
-        """
-        caps = {}
-        for r in ladder:
-            caps.setdefault((r.super_tile, r.block), r.grid_cap)
-        for b in {b for _st, b in list(caps)}:
-            caps.setdefault((1, b), min(c for (_st, cb), c in caps.items() if cb == b))
-        return caps
-
     @property
     def inbox_bytes(self) -> int:
-        """IPC inbox bytes this object holds on *this* rank, across every rung.
+        """IPC inbox bytes this object holds on this rank."""
+        return inbox_bytes_of(self._by_cfg.values())
 
-        ``buf_bytes`` is the primary engine's alone, which understates a
-        ladder-driven object by however many rungs it built. The total is what
-        actually has to fit: the wire buffer is
-        ``2(N-1) * grid * (ST * rank_atoms * tile + 64)``, so a high rung is
-        large on its own and a sweep holding several tuning variants live at
-        once is the realistic way to exhaust a device.
+    def _routed_keys(self, ladder, lo: int, hi: int) -> set:
+        """The engine keys ``_pick_cfg`` can return for a payload of
+        ``lo..hi`` bytes (inclusive), before any engine is built.
+
+        A rung's ST=1 fallback counts only if some payload in the range has
+        too few tiles for the rung's super-tile. Without publish batching
+        ``_pick_cfg`` compares the tiles with the engine's grid, which is
+        not agreed on yet; the rung's ``grid_cap`` bounds it from above, so
+        the fallback is kept wherever it could be taken.
         """
-        return sum(eng.buf_bytes for eng in self._by_cfg.values())
+        keys = set()
+        for nbytes in payload_probes([r.min_bytes for r in ladder], lo, hi):
+            rung = select_rung(ladder, nbytes)
+            keys.add(rung.engine_key)
+            if rung.super_tile == 1:
+                continue
+            enough = rung.super_tile if self._batch_publishes else rung.grid_cap + 1
+            if self._num_tiles(nbytes, rung.block) < enough:
+                keys.add((1, *rung.engine_key[1:]))
+        return keys
 
-    def _ladder_cfg(self, live_bytes: int) -> tuple[int, int]:
-        """``(super_tile, block)`` the ladder assigns to *live_bytes*.
+    def _ladder_cfg(self, live_bytes: int) -> tuple:
+        """The engine key the ladder assigns to *live_bytes*
+        (``TwoShotRung.engine_key``, ``HierRung.engine_key``).
 
         Publishes per rank are ``num_tiles / ST * 2(N-1)`` and cost a full L2
         writeback each, so a bigger payload wants a bigger ST -- but ST also
@@ -580,15 +821,14 @@ class FlyQuickAllReduce:
         and the measurements behind them are in ``MESH_ST_LADDER`` and
         ``RING_ST_LADDER``.
         """
-        rung = select_rung(self._ladder, live_bytes)
-        return (rung.super_tile, rung.block)
+        return select_rung(self._ladder, live_bytes).engine_key
 
     @staticmethod
     def _num_tiles(live_bytes: int, block: int) -> int:
         tile_bytes = int(block) * ATOMS * 16
         return max(1, (live_bytes + tile_bytes - 1) // tile_bytes)
 
-    def _pick_cfg(self, live_bytes: int) -> tuple[tuple[int, int], int]:
+    def _pick_cfg(self, live_bytes: int) -> tuple[tuple, int]:
         """Engine key for a *live_bytes* payload, and its tile count.
 
         The ladder chooses the rung, which fixes the block and so the tile
@@ -597,15 +837,16 @@ class FlyQuickAllReduce:
         there is not.
         """
 
-        want, b = self._ladder_cfg(live_bytes)
+        key = self._ladder_cfg(live_bytes)
+        want, b = key[0], key[1]
         num_tiles = self._num_tiles(live_bytes, b)
         if want == 1:
             st = 1
         elif self._batch_publishes:
             st = want if num_tiles >= want else 1
         else:
-            st = want if num_tiles > self._by_cfg[(want, b)].grid else 1
-        return (st, b), num_tiles
+            st = want if num_tiles > self._by_cfg[key].grid else 1
+        return (st, *key[1:]), num_tiles
 
     def _grid_x(self, num_tiles: int, super_tile: int, grid: int) -> int:
         """Blocks to launch for *num_tiles* tiles under *super_tile*.
@@ -661,9 +902,7 @@ class FlyQuickAllReduce:
         *,
         live_bytes: int,
         divisor: float = DEFAULT_DIVISOR,
-        launch=None,
     ) -> None:
-        """Launch *eng*'s kernel, or *launch*, a build of the same engine."""
         num_tiles = max(1, (live_bytes + eng.tile_bytes - 1) // eng.tile_bytes)
         args = self._launch_args(
             eng,
@@ -678,11 +917,65 @@ class FlyQuickAllReduce:
         # the communicator. Keep cleanup conservative even if launch raises.
         self._has_launched = True
         with torch.cuda.device(self._device_index):
-            _run_compiled(eng.launch if launch is None else launch, *args)
+            if getattr(eng.launch, "_cf", None) is not None:
+                _run_compiled(eng.launch, *args)
+                return
+            # First call: load without launching and make sure that the grid
+            # fits, then launch under the hints the binary is keyed on.
+            hints = self._load_checked(eng, args)
+            with CompilationContext.compile_hints(hints):
+                _run_compiled(eng.launch, *args)
 
-    def cfgs_for(self, lo: int, hi: int) -> list[tuple[int, int]]:
+    def _load_checked(self, eng, args) -> dict:
+        """Compile and load *eng* for *args* without launching it, so that its
+        whole persistent grid is resident, and return the compile hints of
+        that binary.
+
+        ``clamp_grid_cap`` sizes the grid from tables measured on the mesh. A
+        binary that does not fit it would hang. It is compiled again under the
+        waves-per-EU floor of its grid (``resident_waves_per_eu``) instead,
+        which makes the compiler cap its registers. Raises if even the floor does
+        not fit. FlyDSL keys its JIT cache on the hints, so every compile of the
+        engine has to run under the hints returned here.
+        """
+        if eng.compile_hints is not None:
+            return eng.compile_hints
+        compiled = load_launcher(eng.launch, *args)
+        hints = {}
+        if not grid_is_resident(compiled, grid=eng.grid, cu_count=self._cu_count):
+            hints = {
+                "waves_per_eu": resident_waves_per_eu(
+                    grid=eng.grid, block=eng.block, cu_count=self._cu_count
+                )
+            }
+            # The handle is the binary this compile resolved to, so the check
+            # holds even when the hinted compile is served from a cache.
+            with CompilationContext.compile_hints(hints):
+                compiled = load_launcher(eng.launch, *args)
+            check_resident_grid(
+                eng.launch,
+                compiled,
+                grid=eng.grid,
+                cu_count=self._cu_count,
+                owner="FlyQuickAllReduce",
+            )
+            logger.info(
+                "FlyQuickAllReduce: %s does not fit %d persistent workgroups on "
+                "%d CUs; compiled under waves_per_eu=%d instead",
+                kernel_symbol(eng.launch),
+                eng.grid,
+                self._cu_count,
+                hints["waves_per_eu"],
+            )
+        eng.compile_hints = hints
+        return hints
+
+    def cfgs_for(self, lo: int, hi: int) -> list[tuple]:
         """``_by_cfg`` keys a payload of ``lo..hi`` bytes (inclusive) can
         select, in build order."""
+        if self._payload_range is not None:
+            lo = max(lo, self._payload_range[0])
+            hi = min(hi, self._payload_range[1])
         floors = [rung.min_bytes for rung in self._ladder]
         picked = {self._pick_cfg(n)[0] for n in payload_probes(floors, lo, hi)}
         return [key for key in self._by_cfg if key in picked]
@@ -706,7 +999,7 @@ class FlyQuickAllReduce:
             for key in keys:
                 eng = self._by_cfg[key]
                 args = self._launch_args(eng, 0, 0, None, live_bytes=0, num_tiles=0)
-                preload_launcher(eng.launch, *args)
+                self._load_checked(eng, args)
 
     def close(self):
         engines = getattr(self, "_by_cfg", None)
@@ -757,10 +1050,8 @@ class FlyQuickAllReduce:
     def allreduce(self, inp, out, stream=None, divisor: float = DEFAULT_DIVISOR):
         """Two-shot INT4 all-reduce into ``out``.
 
-        ``stream=None`` uses the current PyTorch stream on this device; calls
-        on one communicator run in one serialized device order (see the class
-        docstring). ``divisor`` defaults to 1, which keeps the previous INT4
-        result.
+        ``stream=None`` uses the current PyTorch stream on this device.
+        ``divisor`` defaults to 1, which keeps the previous INT4 result.
         Loaded values are divided by it before the first pack, and the
         finished sum is multiplied by it once. Every rank must pass the same
         divisor; this is not checked, and a mismatch silently gives each rank
@@ -783,6 +1074,14 @@ class FlyQuickAllReduce:
                 "small messages to an exact all-reduce, or pass min_bytes=0 "
                 "to override."
             )
+        if self._payload_range is not None and not (
+            self._payload_range[0] <= live_bytes <= self._payload_range[1]
+        ):
+            raise ValueError(
+                f"FlyQuickAllReduce.allreduce got a {live_bytes} B payload, "
+                f"outside the payload_range {self._payload_range} its engines "
+                "were built for"
+            )
         cfg, _num_tiles = self._pick_cfg(live_bytes)
         self._launch_eng(
             self._by_cfg[cfg],
@@ -792,250 +1091,6 @@ class FlyQuickAllReduce:
             live_bytes=live_bytes,
             divisor=divisor,
         )
-
-    def _sp_engine(self) -> _StEngine:
-        """The engine the single-phase modes run on: ``super_tile=1`` at the
-        default block, whose inbox and colors they share with the all-reduce
-        launches that select the same engine."""
-        if self.algorithm != "mesh":
-            raise ValueError(
-                "reduce_scatter / all_gather need the mesh algorithm, got "
-                f"algorithm={self.algorithm!r}"
-            )
-        if self.inbox_memory != "uncached":
-            raise ValueError(
-                "reduce_scatter / all_gather are validated on the uncached inbox "
-                f"only, got inbox_memory={self.inbox_memory!r}"
-            )
-        eng = self._by_cfg.get((1, BLOCK))
-        if eng is None:
-            raise ValueError(
-                f"reduce_scatter / all_gather need a super_tile=1, block={BLOCK} "
-                f"engine, this object has {sorted(self._by_cfg)}"
-            )
-        return eng
-
-    def _sp_launcher(self, mode):
-        """Build of the ``super_tile=1`` engine for *mode*, made on first use."""
-        launch = self._sp_launch.get(mode)
-        if launch is None:
-            launch = self._algo.build(**self._build_kw[(1, BLOCK)], mode=mode)["launch"]
-            self._sp_launch[mode] = launch
-        return launch
-
-    def _check_sp_payload(self, mode, inp, out, tile_bytes: int) -> int:
-        """Validate a reduce-scatter / all-gather pair; return the full tensor's bytes."""
-        inp_ptr, out_ptr = check_tensors(
-            inp, out, device_index=self._device_index, owner="FlyQuickAllReduce"
-        )
-        inp_bytes = int(inp.numel()) * int(inp.element_size())
-        out_bytes = int(out.numel()) * int(out.element_size())
-        full_bytes, shard_bytes = (
-            (inp_bytes, out_bytes) if mode == MODE_RS else (out_bytes, inp_bytes)
-        )
-        if full_bytes != self.world_size * shard_bytes:
-            raise ValueError(
-                f"{mode}: the full tensor must be world_size={self.world_size} "
-                f"times the shard, got {full_bytes} and {shard_bytes} bytes"
-            )
-        if full_bytes == 0 or full_bytes % tile_bytes != 0:
-            raise ValueError(
-                f"{mode}: the full tensor must be a non-empty whole number of "
-                f"{tile_bytes}-byte tiles, got {full_bytes} bytes"
-            )
-        if full_bytes > MAX_PAYLOAD_BYTES:
-            raise ValueError(
-                "FlyQuickAllReduce payload must not exceed the 4 GiB buffer window"
-            )
-        if max(inp_ptr, out_ptr) < min(inp_ptr + inp_bytes, out_ptr + out_bytes):
-            raise ValueError("FlyQuickAllReduce requires non-overlapping input/output")
-        return full_bytes
-
-    def _capture_open(self, stream) -> bool:
-        """Whether a CUDA graph capture is open on the calling thread's current
-        stream, on the current stream of this engine's device, or on the stream
-        a launch with *stream* runs on. *stream* is resolved as
-        ``_launch_args`` and FlyDSL's ``Stream`` resolve it: ``None`` is the
-        current stream of this engine's device, a ``Stream`` its value, an int
-        a raw handle (0 the null stream), anything else its ``cuda_stream``."""
-        if torch.cuda.is_current_stream_capturing():
-            return True
-        with torch.cuda.device(self._device_index):
-            targets = [torch.cuda.current_stream()]
-            raw = stream.value if isinstance(stream, Stream) else stream
-            if isinstance(raw, torch.cuda.Stream):
-                targets.append(raw)
-            elif stream is not None:
-                handle = 0 if raw is None else raw
-                if not isinstance(handle, int):
-                    handle = handle.cuda_stream
-                targets.append(
-                    torch.cuda.ExternalStream(handle, device=self.device)
-                    if handle
-                    else torch.cuda.default_stream()
-                )
-            for target in targets:
-                with torch.cuda.stream(target):
-                    if torch.cuda.is_current_stream_capturing():
-                        return True
-        return False
-
-    def _sp_preflight(self, kind, inp, out, stream=None) -> None:
-        """Collective: build and load both single-phase modes and agree on the
-        call, before any rank launches one.
-
-        A rank that launches while a peer does not, or while a peer launches
-        another size or mode, polls that peer's flags forever. So every rank
-        catches whatever raises locally here (the engine and codec rules, the
-        tensors, a build, the residency check) and the ranks vote on it through
-        ``self.group``, together with the call kind and the full size (the shard
-        size is fixed by it), which are all that can differ between ranks that
-        get this far (the world size is the group's, the grid the minimum over
-        the ranks). If any rank failed or the kinds or sizes differ, all raise:
-        a failing rank its own exception, the others a ``RuntimeError``.
-
-        *kind* is ``"compile_sp"`` or the mode of the eager launch that runs
-        this; *inp* and *out* are that call's tensors, checked as it checks
-        them (``compile_sp`` passes ``full`` and ``shard``), and *stream* the
-        launch's (``None`` for ``compile_sp``). It loads modules, which a CUDA
-        graph capture cannot do, so it is refused before any vote while a
-        capture is open on that stream or on a current stream
-        (``_capture_open``); every rank must be outside a capture.
-        """
-        if self._capture_open(stream):
-            raise RuntimeError(
-                f"FlyQuickAllReduce: {kind} needs the single-phase preflight, "
-                "which loads kernels and agrees the configuration across ranks "
-                "and cannot run under CUDA graph capture; call "
-                "compile_sp(full, shard) on every rank before capture"
-            )
-        self._sp_ready = False
-        error = fingerprint = None
-        try:
-            eng = self._sp_engine()
-            full_bytes = self._check_sp_payload(
-                MODE_AG if kind == MODE_AG else MODE_RS, inp, out, eng.tile_bytes
-            )
-            args = self._launch_args(eng, 0, 0, None, live_bytes=0, num_tiles=0)
-            with torch.cuda.device(self._device_index):
-                for mode in (MODE_RS, MODE_AG):
-                    launch = self._sp_launcher(mode)
-                    preload_launcher(launch, *args)
-                    _check_sp_residency(launch, eng.grid, self._cu_count)
-            fingerprint = (("kind", kind), ("full_bytes", full_bytes))
-        except Exception as exc:  # noqa: BLE001 -- shared with the peers below
-            error = exc
-        message = None if error is None else f"{type(error).__name__}: {error}"
-        votes = [None] * self.world_size
-        dist.all_gather_object(votes, (message, fingerprint), group=self.group)
-        failed = [
-            f"rank {r}: {msg}" for r, (msg, _fp) in enumerate(votes) if msg is not None
-        ]
-        if not failed and len({fp for _msg, fp in votes}) == 1:
-            self._sp_ready = True
-            return
-        if error is not None:
-            raise error
-        if failed:
-            raise RuntimeError(
-                "FlyQuickAllReduce single-phase preflight failed on another "
-                "rank, so nothing launches: " + "; ".join(failed)
-            )
-        differing = [
-            i
-            for i in range(len(votes[0][1]))
-            if len({fp[i][1] for _msg, fp in votes}) > 1
-        ]
-        raise RuntimeError(
-            "FlyQuickAllReduce single-phase calls differ across ranks, so "
-            "nothing launches: "
-            + "; ".join(
-                f"rank {r} " + ", ".join(f"{fp[i][0]}={fp[i][1]}" for i in differing)
-                for r, (_msg, fp) in enumerate(votes)
-            )
-        )
-
-    def _run_sp(self, mode, inp, out, stream) -> None:
-        # No divisor: the single-phase builds take the default of 1, and the
-        # all-gather's dequant would scale by any other. No ``min_bytes`` floor
-        # either: it guards the all-reduce's small-message accuracy cost, and a
-        # sequence-parallel caller picks this kernel for its layout.
-        if not self._sp_ready:
-            self._sp_preflight(mode, inp, out, stream)
-        eng = self._sp_engine()
-        full_bytes = self._check_sp_payload(mode, inp, out, eng.tile_bytes)
-        self._launch_eng(
-            eng,
-            inp,
-            out,
-            stream,
-            live_bytes=full_bytes,
-            launch=self._sp_launcher(mode),
-        )
-
-    def reduce_scatter(self, inp, out, stream=None):
-        """INT4 reduce-scatter: this rank's contiguous block of the sum.
-
-        ``inp`` is this rank's bf16 ``[T, H]`` partial and ``out`` the
-        ``[T / world_size, H]`` block ``[rank * T/W, (rank + 1) * T/W)`` of the
-        element-wise sum over ranks. Only byte sizes are checked: ``inp`` must
-        be ``world_size`` times ``out`` and a whole number of tiles
-        (``tile_bytes``, 32 KiB), so pass ``T`` divisible by ``world_size``.
-        Every partial, this rank's own included, goes through the INT4 codec,
-        so a row's value does not depend on which rank owns it (the all-reduce
-        adds its own share exactly). Shares the inbox slots and colors with the
-        all-reduce launches that go through the same engine; every rank must
-        issue the same sequence of launches and sizes, and every launch and
-        graph replay on this communicator must run in one serialized device
-        order (see the class docstring, which also has the call rules). Needs
-        the mesh algorithm, the uncached inbox, a ``super_tile=1`` engine at
-        the default block and the INT4 codec (the build refuses the fp16 wire
-        codec).
-
-        Until ``compile_sp`` has passed on every rank, the first eager call
-        runs it with these tensors, which makes that call a collective (every
-        rank makes it, in the same mode and with the same sizes), and a call
-        is refused while ``stream``, or the current stream of the calling
-        thread or of this engine's device, is capturing a CUDA graph.
-        """
-        self._run_sp(MODE_RS, inp, out, stream)
-
-    def all_gather(self, inp, out, stream=None):
-        """INT4 all-gather of contiguous row blocks.
-
-        ``inp`` is this rank's bf16 ``[T / world_size, H]`` block and ``out``
-        the ``[T, H]`` concatenation of every rank's block, in rank order. This
-        rank's own block is round-tripped through the codec too, so every rank
-        holds bitwise-equal output. Same size, sequence, ordering, engine,
-        codec and ``compile_sp`` rules as ``reduce_scatter``, and the call
-        rules of the class docstring.
-        """
-        self._run_sp(MODE_AG, inp, out, stream)
-
-    def compile_sp(self, full, shard) -> None:
-        """Collective preflight of ``reduce_scatter`` and ``all_gather``: JIT-
-        compile both and load them onto the device, launching neither, and
-        agree across the ranks that they can run. Call it on every rank, with
-        the same sizes, before CUDA graph capture; the first eager
-        ``reduce_scatter`` or ``all_gather`` runs it if nobody has.
-
-        ``full`` is a ``[T, H]`` tensor and ``shard`` a ``[T / world_size, H]``
-        one; they are checked as ``reduce_scatter`` would check them and left
-        untouched. Each rank catches what fails locally (the engine and codec
-        rules, the tensors, the builds, and whether every block of a build's
-        grid fits the device at once, which the persistent kernels need), and
-        the ranks compare the call kind and these sizes through ``group``. If
-        any rank failed or they differ, every rank raises, the failing rank its
-        own exception and the others a ``RuntimeError``, and no launch is
-        accepted until a preflight passes (a failed repeat call revokes an
-        earlier pass). The exception types differ between ranks, so do not
-        branch on the type. Later shapes are checked on their own rank only,
-        the checks that depend on addresses (overlap, alignment) included, so
-        they must agree across ranks as well. Refused while the current stream
-        of the calling thread or of this engine's device is capturing a CUDA
-        graph.
-        """
-        self._sp_preflight("compile_sp", full, shard)
 
 
 class QuickAllReduceInt4(FlyQuickAllReduce):
@@ -1134,17 +1189,33 @@ class FlyQuickAllReduceRMSNorm:
         hiddens: tuple[int, ...] = (),
         link: str | None = None,
         low_latency: bool | None = None,
+        handshake: str | None = None,
+        tuning: MeshKnobs | str | None = None,
     ):
         check_world_size(world_size)
+        if handshake is not None and handshake not in HANDSHAKES:
+            raise ValueError(
+                f"handshake must be one of {HANDSHAKES}, got {handshake!r}"
+            )
         link = resolve_link(link)
         if algorithm not in ALGORITHMS:
             raise ValueError(
                 f"algorithm must be one of {tuple(ALGORITHMS)}, got {algorithm!r}"
             )
         algo = ALGORITHMS[algorithm]
-        if super_tile is not None and super_tile not in algo.super_tiles:
+        if algo.hierarchical:
             raise ValueError(
-                f"super_tile must be one of {algo.super_tiles} for "
+                f"FlyQuickAllReduceRMSNorm has no {algorithm!r} build; use "
+                "'mesh' or 'ring'"
+            )
+        # The mesh also takes 2 and 4 on the Lamport handshake, which a rung may
+        # name without the pin; the kernel build rejects them on a flag one.
+        legal_st = (
+            mesh_super_tiles("lamport") if algorithm == "mesh" else algo.super_tiles
+        )
+        if super_tile is not None and super_tile not in legal_st:
+            raise ValueError(
+                f"super_tile must be one of {legal_st} for "
                 f"algorithm={algorithm!r}, got {super_tile!r}"
             )
         rs_codec, ag_codec = _resolve_codecs(algo, int(world_size), rs_codec, ag_codec)
@@ -1176,6 +1247,7 @@ class FlyQuickAllReduceRMSNorm:
         inbox_flags, resolved_inbox = resolve_inbox_flags(
             inbox_memory, world_size, link
         )
+        _check_inbox_agrees(resolved_inbox, group)
         self._device_index = _cuda_index(device, owner="FlyQuickAllReduceRMSNorm")
         self.group = group
         self.device = torch.device("cuda", self._device_index)
@@ -1237,11 +1309,28 @@ class FlyQuickAllReduceRMSNorm:
             self._pins["low_latency"] = bool(low_latency)
             if low_latency:
                 self._pins["super_tile"] = 1
-        # hidden -> (that width's ladder, its grid cap per (super-tile, low_latency)).
-        self._ladders: dict[int, tuple[tuple, dict[tuple[int, bool], int]]] = {}
+        # ``handshake`` replaces the ladder's on every rung; None keeps it.
+        if handshake is not None:
+            self._pins["handshake"] = handshake
+        # ``tuning`` (``MeshKnobs`` or its string form) replaces the knobs of
+        # every rung; None keeps the ladder's own. Mesh only, Lamport only
+        # (``FusedTwoShotRung`` checks the latter when the pin is applied).
+        if tuning is not None:
+            tuning = MeshKnobs.parse(tuning)
+            if algorithm != "mesh" and not tuning.is_default():
+                raise ValueError(
+                    f"algorithm={algorithm!r} takes no mesh tuning knobs, got "
+                    f"{str(tuning)!r}"
+                )
+            self._pins["knobs"] = tuning
+        # hidden -> (that width's ladder, its grid cap per
+        # (super-tile, low_latency, knobs)).
+        self._ladders: dict[
+            int, tuple[tuple, dict[tuple[int, bool, MeshKnobs], int]]
+        ] = {}
 
-        # (hidden, super_tile, mxfp4, low_latency) -> (engine, spec). The MXFP4 and
-        # low-latency builds are separate engines, made on first use.
+        # (hidden, super_tile, mxfp4, low_latency, knobs) -> (engine, spec). The
+        # MXFP4 and low-latency builds are separate engines, made on first use.
         self._by_cfg: dict[tuple, tuple] = {}
         try:
             for h in sorted({int(x) for x in hiddens}):
@@ -1521,26 +1610,46 @@ class FlyQuickAllReduceRMSNorm:
         """``(rungs, grid cap per super-tile)`` at *hidden*: the policy's
         ladder for this width, or its default ladder, with the pins applied.
 
-        ST=1 is always built: it is the fallback when a payload has fewer
-        tiles than the chosen super-tile.
+        Each knob set with an ST>1 rung also gets an ST=1 engine: it is the
+        fallback when a payload has fewer tiles than the chosen super-tile.
         """
         hidden = int(hidden)
         got = self._ladders.get(hidden)
         if got is None:
-            rungs = tuple(
-                dataclasses.replace(r, **self._pins)
-                for r in self._algo.fused_st_ladder(
-                    world_size=self.world_size,
-                    link=self.link,
-                    arch=self.arch,
-                    hidden=hidden,
-                )
+            rungs = self._algo.fused_st_ladder(
+                world_size=self.world_size,
+                link=self.link,
+                arch=self.arch,
+                hidden=hidden,
             )
+            # Before the other pins: a pinned ``tuning`` then replaces the
+            # default knobs this leaves, and still has to suit the handshake.
+            if "handshake" in self._pins:
+                rungs = [_pin_handshake(r, self._pins["handshake"]) for r in rungs]
+            rungs = tuple(dataclasses.replace(r, **self._pins) for r in rungs)
+            named = {r.handshake for r in rungs}
+            if len(named) != 1:
+                raise ValueError(
+                    f"every rung of the hidden={hidden} ladder must name one "
+                    f"handshake, got {named}"
+                )
             by_cap = {}
             for r in rungs:
-                by_cap.setdefault((r.super_tile, r.low_latency), r.grid_cap)
-            by_cap.setdefault((1, False), min(by_cap.values()))
-            got = self._ladders[hidden] = (rungs, dict(sorted(by_cap.items())))
+                by_cap.setdefault((r.super_tile, r.low_latency, r.knobs), r.grid_cap)
+            # The ST=1 fallback of each knob set that has an ST>1 rung: a tuned
+            # rung falls back to its own tuned kernel. A knob set on ST=1 rungs
+            # only never falls back, so it builds no engine of its own.
+            for kn in {k for st, _ll, k in list(by_cap) if st > 1}:
+                by_cap.setdefault(
+                    (1, False, kn),
+                    min(c for (_st, _ll, k), c in by_cap.items() if k == kn),
+                )
+            got = self._ladders[hidden] = (
+                rungs,
+                dict(
+                    sorted(by_cap.items(), key=lambda kv: (*kv[0][:2], str(kv[0][2])))
+                ),
+            )
         return got
 
     def _build_hidden(self, hidden: int, mxfp4: bool = False) -> None:
@@ -1558,9 +1667,9 @@ class FlyQuickAllReduceRMSNorm:
                 hidden, self.world_size, self.block, wide_rows=self._wide_rows(hidden)
             )
         block, _atoms_per_row, h_pad = self._geom_for(hidden)
-        _rungs, by_cap = self._ladder(hidden)
-        for (st, low_latency), rung_cap in by_cap.items():
-            key = (hidden, st, bool(mxfp4), low_latency)
+        rungs, by_cap = self._ladder(hidden)
+        for (st, low_latency, kn), rung_cap in by_cap.items():
+            key = (hidden, st, bool(mxfp4), low_latency, kn)
             if key in self._by_cfg:
                 continue
             check_build_outside_capture(owner="FlyQuickAllReduceRMSNorm", hidden=hidden)
@@ -1577,7 +1686,9 @@ class FlyQuickAllReduceRMSNorm:
                 block=block,
                 h_pad=h_pad,
                 mxfp4=bool(mxfp4),
+                handshake=rungs[0].handshake,
                 **({"low_latency": True} if low_latency else {}),
+                **({"knobs": kn} if self._algo.has_knobs else {}),
             )
             if spec["lds_bytes"] * (2 if low_latency else 1) > self._lds_capacity:
                 raise ValueError(
@@ -1601,10 +1712,10 @@ class FlyQuickAllReduceRMSNorm:
 
     @property
     def inbox_bytes(self) -> int:
-        """IPC inbox bytes this object holds on this rank, across every engine."""
+        """IPC inbox bytes this object holds on this rank."""
         if self._registered_engine is not None:
-            return self._registered_engine.buf_bytes
-        return sum(eng.buf_bytes for eng, _ in self._by_cfg.values())
+            return inbox_bytes_of([self._registered_engine])
+        return inbox_bytes_of(self._by_cfg.values())
 
     @property
     def hiddens(self) -> tuple[int, ...]:
@@ -1622,31 +1733,40 @@ class FlyQuickAllReduceRMSNorm:
         is the footprint a tile *count* has to divide. They are equal whenever
         the build is not padded.
         """
-        key = (
-            int(hidden),
-            1,
-            False,
-            False,
-        )  # ST=1 is always built; see the constructor
-        if key not in self._by_cfg:
+
+        # The tile does not depend on the super-tile, the knobs or low latency,
+        # so any engine built for this width has it.
+        def _find():
+            return next(
+                (
+                    v[1]["hbm_tile_bytes"]
+                    for k, v in self._by_cfg.items()
+                    if k[0] == int(hidden)
+                ),
+                None,
+            )
+
+        got = _find()
+        if got is None:
             self._build_hidden(int(hidden))
-        return self._by_cfg[key][1]["hbm_tile_bytes"]
+            got = _find()
+        return got
 
     def _pick_cfg(
         self, hidden: int, live_bytes: int, num_tiles: int, mxfp4: bool = False
     ) -> tuple:
         rungs, by_cap = self._ladder(hidden)
         rung = select_rung(rungs, live_bytes)
-        want, low_latency = rung.super_tile, rung.low_latency
+        want, low_latency, kn = rung.super_tile, rung.low_latency, rung.knobs
         if want != 1:
             if self._batch_publishes:
                 want = want if num_tiles >= want else 1
             else:
-                key = (int(hidden), want, bool(mxfp4), False)
+                key = (int(hidden), want, bool(mxfp4), False, kn)
                 built = self._by_cfg.get(key)
-                grid = built[0].grid if built else by_cap[(want, False)]
+                grid = built[0].grid if built else by_cap[(want, False, kn)]
                 want = want if num_tiles > grid else 1
-        key = (int(hidden), want, bool(mxfp4), bool(low_latency))
+        key = (int(hidden), want, bool(mxfp4), bool(low_latency), kn)
         if key not in self._by_cfg:
             self._build_hidden(int(hidden), mxfp4)
         return key
@@ -1751,7 +1871,26 @@ class FlyQuickAllReduceRMSNorm:
                 _run_compiled(eng.launch, *args)
                 return
             with self._compile_hints(spec):
+                self._load_checked(eng, args)
                 _run_compiled(eng.launch, *args)
+
+    def _load_checked(self, eng, args) -> None:
+        """Compile and load *eng* for *args* without launching it, and raise
+        if its grid cannot be resident (``check_resident_grid``).
+
+        The occupancy query loads a module, which HIP graph capture forbids,
+        so it runs once per engine, at ``preload`` or on the first call.
+        """
+        if eng.compile_hints is not None:
+            return
+        check_resident_grid(
+            eng.launch,
+            load_launcher(eng.launch, *args),
+            grid=eng.grid,
+            cu_count=self._cu_count,
+            owner="FlyQuickAllReduceRMSNorm",
+        )
+        eng.compile_hints = CompilationContext.get_compile_hints()
 
     def _launch_args(
         self,
@@ -2041,7 +2180,7 @@ class FlyQuickAllReduceRMSNorm:
                     eng, spec, (0,) * 5, 0.0, None, live_bytes=0, num_tiles=0
                 )
                 with self._compile_hints(spec):
-                    preload_launcher(eng.launch, *args)
+                    self._load_checked(eng, args)
 
     def variant(self, hidden: int, nbytes: int, mxfp4: bool = False) -> str:
         """``<jit symbol>/g<grid>/x<grid_x>`` for this (hidden, payload)."""
