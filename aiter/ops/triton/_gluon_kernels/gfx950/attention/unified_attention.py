@@ -1531,10 +1531,7 @@ class AttentionProgram:
     def softmax_part1(self, p, L, acc, alpha, target_dtype=gl.bfloat16):
         acc = acc * alpha[:, None]
         l_ij = gl.sum(p, 1)
-        if target_dtype != gl.bfloat16:
-            p = p.to(target_dtype)
-        else:
-            p = p.to(target_dtype, fp_downcast_rounding="rtz")
+        p = p.to(target_dtype)
         if self.cfg.USE_EXPLICIT_FMA:
             L = gl.fma(L, alpha, l_ij)
         else:
@@ -1895,7 +1892,7 @@ def find_seq_idx(
     return left - 1
 
 
-@gluon.jit(do_not_specialize=["num_blocks", "num_seqs"])
+@gluon.jit(do_not_specialize=["num_blocks"])
 def _unified_attention_gluon_kernel(
     query_ptr,  # [num_tokens, num_query_heads, head_size]
     key_cache_ptr,  # [num_blks, blk_size, num_kv_heads, head_size]
