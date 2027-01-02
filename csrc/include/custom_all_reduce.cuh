@@ -4448,7 +4448,7 @@ __global__ void __launch_bounds__(block_size) ar_ll128_unroll2(
 // on the other ranks, never for another block of its own launch.
 //
 // Sums run in fp32 in rank order 0..ngpus-1 and round once, so every rank gets
-// the same bits. A one-shot can keep the fp32 sum instead (OutT = fp32).
+// the same bits.
 //
 // Wave split: a block is ngpus waves over the same kLamportWaveSize positions;
 // wave w talks to rank (rank + w) % ngpus only, so wave 0 is this rank, each
@@ -4559,27 +4559,23 @@ DINLINE P lamportLoadPack(const P* __restrict__ input, const P* __restrict__ oth
  * inbox of rank peer = (rank + w) % ngpus, polls slot[peer] of its own inbox
  * and puts what it got into LDS by source rank. Wave 0 puts its own packs
  * there. After one __syncthreads wave 0 sums in rank order and writes the
- * output while the other waves re-arm their slot. The output is T, or with
- * OutT = fp32 the sum as it is, not rounded.
+ * output while the other waves re-arm their slot.
  */
-template <typename T, int ngpus, bool ADD = false, typename OutT = T>
+template <typename T, int ngpus, bool ADD = false>
 __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceWaveSplit(
     const T* __restrict__ input,
     const T* __restrict__ other, // ADD: all-reduce input + other, else unused
-    OutT* __restrict__ result,
+    T* __restrict__ result,
     LamportPeers peers,
     uint32_t* __restrict__ round_counter, // [kLamportMaxBlocks], rank-local
     int rank,
     int num_packs) // 16B packs in the message
 {
     static_assert(sizeof(T) == 2, "sentinel 0xffff is only defined for 2-byte dtypes");
-    static_assert(std::is_same_v<OutT, T> || (std::is_same_v<OutT, opus::fp32_t> && !ADD),
-                  "the output is T, or fp32 without ADD");
     constexpr int pack_size        = 16 / sizeof(T);
     constexpr int64_t buffer_packs = (int64_t)ngpus * kLamportMaxPacks;
     using P        = typename opus::vector_t<T, pack_size>;
     using A        = typename opus::vector_t<opus::fp32_t, pack_size>;
-    using O        = typename opus::vector_t<OutT, pack_size>;
     using ui32x4_t = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
     union pack
     {
@@ -4645,11 +4641,11 @@ __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceW
             for(int j = 0; j < pack_size; ++j)
                 acc[j] = i == 0 ? upcast_s(rank_data[j]) : acc[j] + upcast_s(rank_data[j]);
         }
-        O out_val;
+        P out_val;
 #pragma unroll
         for(int j = 0; j < pack_size; ++j)
-            out_val[j] = downcast_s<OutT>(acc[j]);
-        *(reinterpret_cast<O*>(result) + pack_id) = out_val;
+            out_val[j] = downcast_s<T>(acc[j]);
+        *(reinterpret_cast<P*>(result) + pack_id) = out_val;
     }
 
     if(threadIdx.x == 0)
@@ -4822,10 +4818,9 @@ struct LamportState
 
     // the message must be whole 16B packs, at most oneShotMaxBytes()
     // other: all-reduce input + other (same numel), nullptr for input alone
-    // OutT: T, or fp32 for the sum as it is (not rounded), which takes no other
-    template <typename T, typename OutT = T>
+    template <typename T>
     void runOneShot(
-        hipStream_t stream, const T* input, OutT* output, int64_t numel, const T* other = nullptr)
+        hipStream_t stream, const T* input, T* output, int64_t numel, const T* other = nullptr)
     {
         const int64_t bytes     = numel * (int64_t)sizeof(T);
         const int64_t num_packs = bytes / 16;
@@ -4833,8 +4828,6 @@ struct LamportState
             throw std::runtime_error("lamport one-shot: " + std::to_string(bytes) +
                                      "B is not whole 16B packs within " +
                                      std::to_string(oneShotMaxBytes()) + "B");
-        if(!std::is_same_v<OutT, T> && other != nullptr)
-            throw std::runtime_error("lamport one-shot: an fp32 output takes no other");
         if(num_packs == 0)
             return;
         const int num_blocks = (int)((num_packs + kLamportWaveSize - 1) / kLamportWaveSize);
@@ -4861,32 +4854,27 @@ struct LamportState
     }
 
     private:
-    // An fp32 output (OutT != T) is the one-shot's alone: no two-shot, no other.
-    template <typename T, typename OutT>
+    template <typename T>
     void launch(bool is_one_shot,
                 hipStream_t stream,
                 const T* input,
                 const T* other,
-                OutT* output,
+                T* output,
                 int num_blocks,
                 int count)
     {
 #define LAUNCH_LAMPORT_KERNELS(NGPUS, ADD)                                            \
     if(is_one_shot)                                                                   \
-        lamportAllReduceWaveSplit<T, NGPUS, ADD, OutT>                                \
+        lamportAllReduceWaveSplit<T, NGPUS, ADD>                                      \
             <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(                    \
                 input, other, output, one_shot_peers, d_one_shot_round, rank, count); \
-    else if constexpr(std::is_same_v<OutT, T>)                                        \
+    else                                                                              \
         lamportAllReduceTwoShotWaveSplit<T, NGPUS, ADD>                               \
             <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(                    \
                 input, other, output, two_shot_peers, d_two_shot_round, rank, count);
 #define LAUNCH_LAMPORT(NGPUS)                    \
     case NGPUS:                                  \
-        if constexpr(!std::is_same_v<OutT, T>)   \
-        {                                        \
-            LAUNCH_LAMPORT_KERNELS(NGPUS, false) \
-        }                                        \
-        else if(other != nullptr)                \
+        if(other != nullptr)                     \
         {                                        \
             LAUNCH_LAMPORT_KERNELS(NGPUS, true)  \
         }                                        \
@@ -5648,8 +5636,7 @@ class CustomAllreduce
     // so up to 64MB (TP8 down to 0.90x), so it runs there. Two-shot was still
     // 1.01-1.27x faster above these caps on gfx942; that gain is given up.
     // The forced kernels (lamportAllReduce) take up to oneShotMaxBytes()
-    // (640KB) and twoShotMaxBytes() (2MB), for the sweeps; the one-shot also
-    // serves custom_all_reduce(out_dtype=torch.float32).
+    // (640KB) and twoShotMaxBytes() (2MB), for the sweeps.
     LamportKernel lamportKernel(int64_t numel) const
     {
         if(!lamport_)
@@ -5692,12 +5679,11 @@ class CustomAllreduce
 
     // Runs one lamport kernel; LamportKernel::none does nothing. With other
     // (numel elements too) it all-reduces input + other, adding as it loads
-    // (lamportLoadPack), bit for bit all-reducing the materialized sum. OutT is
-    // T, or fp32 for the one-shot's sum as it is, not rounded.
-    template <typename T, typename OutT = T>
+    // (lamportLoadPack), bit for bit all-reducing the materialized sum.
+    template <typename T>
     void runLamport(hipStream_t stream,
                     const T* input,
-                    OutT* output,
+                    T* output,
                     int64_t numel,
                     LamportKernel kernel,
                     const T* other = nullptr)
@@ -5705,15 +5691,9 @@ class CustomAllreduce
         if(kernel != LamportKernel::none && !lamport_)
             throw std::runtime_error("runLamport: initLamport was not called");
         if(kernel == LamportKernel::one_shot)
-            lamport_->runOneShot<T, OutT>(stream, input, output, numel, other);
+            lamport_->runOneShot<T>(stream, input, output, numel, other);
         else if(kernel == LamportKernel::two_shot)
-        {
-            if constexpr(std::is_same_v<OutT, T>)
-                lamport_->runTwoShot<T>(stream, input, output, numel, other);
-            else
-                throw std::runtime_error(
-                    "lamport all-reduce: an fp32 output runs on the one-shot (kernel 1) only");
-        }
+            lamport_->runTwoShot<T>(stream, input, output, numel, other);
     }
 
     template <typename T>

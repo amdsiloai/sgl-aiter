@@ -35,6 +35,9 @@ from .utils.jit_cache import (
     snapshot_compiled_kids,
     stage_blob_sources,
 )
+
+# Used by the eval() of the optCompilerConfig.json strings in get_args_of_build().
+from .utils.mha_recipes import _ck_targets_flag  # noqa: F401
 from .utils.torch_guard import torch_compile_guard
 
 # Keep the top-level alias for tools that share the eager dispatch switches.
@@ -172,12 +175,6 @@ AITER_CONFIG_FMOE_SWIGLU_LIMIT = os.getenv(
     "AITER_CONFIG_FMOE_SWIGLU_LIMIT",
     f"{AITER_ROOT_DIR}/aiter/configs/tuned_swiglu_limit_fmoe.csv",
 )
-
-# Tuned families whose lookups read rows by their exact _tag (read_table's `tag`
-# in aiter/moev2/dispatch/tuned.py): fused_moe reads the swiglu_limit table for
-# `swiglu_limit=N` and for `swiglu_limit=N;flydsl_fallback` only. The duplicate-
-# shape check keys these families on the raw _tag.
-_TAG_SELECTED_FAMILIES = frozenset({"tuned_swiglu_limit_fmoe"})
 
 AITER_CONFIG_FMOE_STAGE2_FP8 = os.getenv(
     "AITER_CONFIG_FMOE_STAGE2_FP8",
@@ -775,17 +772,11 @@ class AITER_CONFIG:
 
         # Numeric columns compare as numbers, so 256 and 256.0 are one shape.
         comparable = merge_df.apply(as_numbers)
-        # The key as it is compared, for the messages below.
-        shown_keys = list(dedup_keys)
-        if has_tag and merge_name not in _TAG_SELECTED_FAMILIES:
-            # read_table without a tag skips the rows tagged flydsl_fallback
-            # and serves every other row whatever its _tag, keeping the first
-            # per shape; the read for replaced rows takes only flydsl_fallback.
-            # So as a key the tag separates only those two kinds of row. Both
-            # reads compare the label exactly, so a padded "flydsl_fallback "
-            # is a live row there and here.
-            comparable["_tag"] = merge_df["_tag"].astype(str).eq("flydsl_fallback")
-            shown_keys[shown_keys.index("_tag")] = "_tag (fallback or live)"
+        # A blank pad means no pad, as in fused_moe.
+        if "intermediate_pad" in comparable.columns:
+            comparable["intermediate_pad"] = pd.to_numeric(
+                comparable["intermediate_pad"], errors="coerce"
+            ).fillna(0)
         duplicated_mask = comparable.duplicated(subset=dedup_keys, keep=False)
         if not duplicated_mask.any():
             return
@@ -794,7 +785,7 @@ class AITER_CONFIG:
         dup_rows = merge_df[duplicated_mask].sort_values(dedup_keys)
         dup_header = (
             f"Found {dup_count} duplicate shape entries during merge of "
-            f"'{merge_name}' (dedup key: {shown_keys}).\n"
+            f"'{merge_name}' (dedup key: {dedup_keys}).\n"
         )
         env_hint = (
             f"To use only specific tables, set {env_name or 'the matching AITER_CONFIG_* env var'} "
@@ -810,14 +801,7 @@ class AITER_CONFIG:
         if "select" in dup_rows.columns and "aiter" in sys.modules:
             from aiter.utility.power_configs import power_merge_conflict
 
-            # Group on the keys as the check above compared them: numeric cells
-            # as numbers, the tag as fallback or live where it was so compared.
-            # Rows it took for one shape must not fall into separate groups on
-            # 256 against 256.0 or on a label.
-            conflict = power_merge_conflict(
-                dup_rows.assign(**{key: comparable[key] for key in dedup_keys}),
-                dedup_keys,
-            )
+            conflict = power_merge_conflict(dup_rows, dedup_keys)
         if conflict:
             # Ranking these rows against each other would compare watts from
             # different clocks or caps, or energy against latency. Keep every
@@ -937,6 +921,9 @@ class AITER_CONFIG:
             keys.append("gfx")
         if "_tag" in merge_df.columns:
             keys.append("_tag")
+        # fused_moe matches rows with a nonzero intermediate_pad only to that pad.
+        if "intermediate_pad" in merge_df.columns and "intermediate_pad" not in keys:
+            keys.append("intermediate_pad")
         # Only key on columns actually present in the merged frame. Most
         # families carry cu_num, but some (e.g. the mxscale batched-GEMM
         # table) key on gfx and never carry cu_num; keeping a missing column
@@ -1714,6 +1701,11 @@ def _targets_gfx1250(detect_gfx) -> bool:
     )
 
 
+def _fp4x2_target(detect_gfx) -> bool:
+    """True when any targeted arch has FP4, which gfx942 lacks."""
+    return any(arch != "gfx942" for arch in _build_archs_from_env(detect_gfx))
+
+
 def _cluster_launch_target(detect_gfx) -> bool:
     """True when any targeted arch wants -DAITER_ENABLE_CLUSTER_LAUNCH."""
     return _targets_gfx1250(detect_gfx)
@@ -1820,7 +1812,7 @@ def build_module(
         # as in CK-tile's target("no-packed-fp32-ops") kentry. This flag restores the inlining.
         if hip_version >= Version("7.16"):
             flags_hip += ["-mllvm -ignore-tti-inline-compatible=true"]
-        if get_gfx() != "gfx942" and int(os.getenv("AITER_FP4x2", "1")) > 0:
+        if _fp4x2_target(get_gfx) and int(os.getenv("AITER_FP4x2", "1")) > 0:
             flags_hip += ["-D__Float4_e2m1fn_x2"]
         # Cluster launch is a HOST-side API question (hipDrvLaunchKernelEx +
         # HIP_LAUNCH_CONFIG appear in ROCm 7.0), not a question about which GPU
