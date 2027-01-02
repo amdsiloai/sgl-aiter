@@ -34,7 +34,8 @@ triton are gfx1250-only here and drop out of the sweep elsewhere.
 
 Routine performance comparisons use ``--num_kv_splits auto`` so each backend
 uses its host-selected split count. Explicit split sweeps remain available for
-manual tuning and functional checks.
+manual tuning and functional checks. For v41_fp4, ``asm split`` reports S{k}
+for a uniform split of k or M{k} for an S1 body and a split-k tail.
 
 Example CLI usage::
 
@@ -63,6 +64,7 @@ import torch
 
 from aiter.benchmark_data_init import DATA_DISTS, fill, make_generator
 from aiter.benchmark_reporting import print_json_table
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.mla_sparse_prefill import (
     mla_sparse_prefill,
     mla_sparse_prefill_v4,
@@ -70,7 +72,7 @@ from aiter.ops.mla_sparse_prefill import (
 )
 from aiter.ops.mla_sparse_prefill_v41_asm import (
     _asm_sparse_prefill_v41,
-    _auto_v41_asm_splits,
+    _auto_v41_plan,
 )
 from aiter.test_common import (
     benchmark,
@@ -774,7 +776,7 @@ _PREC_BACKENDS = {
 
 # Baked into the asm code object; its Q address math needs gridDim.y == 1.
 _ASM_HEADS = 128
-# The fused V4.1 code object covers all 64 heads of one query per workgroup.
+# The fused V4.1 ASM kernels require 64 query heads.
 _ASM_V41_HEADS = 64
 
 # Only gfx1250's pa_prefill_sparse reads a second KV source; the rest reject it.
@@ -809,6 +811,22 @@ _ATOL = 1e-2
 # ---------------------------------------------------------------------------
 # Single-case driver
 # ---------------------------------------------------------------------------
+
+
+def _v41_asm_split_label(
+    n: int,
+    prefix_nnz: int,
+    extend_nnz: int,
+    prefix_rows: int,
+    num_kv_splits: int | None,
+) -> str:
+    if n == 0:
+        return "no launch"
+    if num_kv_splits is not None:
+        return f"S{num_kv_splits}"
+    # The benchmark lets the fused wrapper allocate its own partial workspace.
+    body_clusters, width = _auto_v41_plan(n, prefix_nnz, extend_nnz, prefix_rows)
+    return f"M{width}" if body_clusters else f"S{width}"
 
 
 @benchmark()
@@ -1017,15 +1035,12 @@ def run_mla_sparse_prefill(
                         + n * (128 + 8)  # two BF16 coefficient rows + int64 position
                     )
                     row["asm boundary"] = "BF16 Q -> FP8 O/E8M0"
-                    row["asm split"] = (
-                        _auto_v41_asm_splits(
-                            n,
-                            total_nnz,
-                            prefix_nnz=prefix_nnz,
-                            prefix_rows=kernel_inputs["unified_kv"].shape[0],
-                        )
-                        if num_kv_splits is None
-                        else num_kv_splits
+                    row["asm split"] = _v41_asm_split_label(
+                        n,
+                        prefix_nnz,
+                        extend_nnz,
+                        kernel_inputs["unified_kv"].shape[0],
+                        num_kv_splits,
                     )
                 else:
                     # V4 packs its NoPE scales/padding into the 512-byte row.
@@ -1129,6 +1144,53 @@ def _check_opus_csr_case(
 
 def test_opus_csr_without_sink():
     _check_opus_csr_case(65, 24, 129, 129, 65, torch.bfloat16, 1, has_sink=False)
+
+
+# The larger head counts run prebuilt code objects (opus/build_co.sh): these cases
+# fail if a rebuild loses the minus infinity of a missing sink.
+# One key per query: a stray sink takes about half its weight. Among many keys the
+# same sink can stay within the tolerance.
+def test_opus_csr_without_sink_prebuilt():
+    _check_opus_csr_case(65, 64, 1, 0, 1, torch.bfloat16, 1, has_sink=False)
+
+
+@pytest.mark.parametrize(
+    "prec, h",
+    [
+        ("v4_fp8", 16),
+        ("v4_fp8", 64),
+        ("v41_fp8", 16),
+        ("v41_fp8", 32),
+        ("v41_fp4", 16),
+        ("v41_fp4", 32),
+    ],
+)
+def test_opus_csr_without_sink_quantized(prec, h):
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("the OPUS paths under test require gfx950")
+    shape = {"n": 65, "h": h, "total_pages": 1, "total_tokens": 0, "topk": 1}
+    if prec == "v4_fp8":
+        prefill = mla_sparse_prefill_v4
+        data = _make_inputs_fp8(**shape, seed=42)
+    else:
+        prefill = mla_sparse_prefill_v41
+        data = _make_inputs_v41(**shape, seed=42, prefix_fp4=prec == "v41_fp4")
+    softmax_scale = 1.0 / math.sqrt(512)
+    # An explicit -inf sink contributes zero to the unchanged FP32 reference.
+    data["ref"]["attn_sink"].fill_(-math.inf)
+    expected = _ref_mla_sparse_prefill_fp8(**data["ref"], softmax_scale=softmax_scale)
+    data["kernel"]["attn_sink"] = None
+    actual = prefill(
+        **data["kernel"],
+        softmax_scale=softmax_scale,
+        num_kv_splits=1,
+        backend="opus",
+    )
+    err = checkAllclose(
+        actual, expected, rtol=_RTOL, atol=_ATOL, tol_err_ratio=_ERR_TOL
+    )
+    assert err <= _ERR_TOL
+    assert torch.isfinite(actual).all()
 
 
 @pytest.mark.parametrize("has_sink", [False, True], ids=["no-sink", "lower-sink"])

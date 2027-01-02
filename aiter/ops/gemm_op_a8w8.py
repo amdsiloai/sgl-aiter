@@ -285,11 +285,11 @@ def gemm_a8w8_bpreshuffle_flydsl(
     bias: Tensor | None,
 ) -> Tensor:
     kernel_name = str(config.get("kernelName", ""))
-    # Only the 4-wave INT8 epilogue adds a bias; the INT8 dispatch routes every biased
-    # call to it.
+    # Only the 4-wave epilogue adds a bias; the INT8 dispatch routes every biased call
+    # to it.
     if bias is not None and not _is_4wave_kernel_name(kernel_name):
         raise ValueError(
-            f"gemm_a8w8_bpreshuffle: bias needs a 4-wave INT8 kernel, got {kernel_name!r}"
+            f"gemm_a8w8_bpreshuffle: bias needs a 4-wave kernel, got {kernel_name!r}"
         )
     # gfx1250 runs the WMMA ptpc backend; other archs use the MFMA preshuffle path.
     if is_gfx1250_family(get_gfx()):
@@ -481,12 +481,12 @@ def gemm_a8w8_bpreshuffle_flydsl_preset(
     The explicit-config counterpart of :func:`gemm_a8w8_bpreshuffle`: no tuned
     table lookup and no silent CK fallback -- ``config["kernelName"]`` must name
     a FlyDSL preshuffle (``flydsl_bpreshuflle_<tm>x<tn>x<tk>_...`` or
-    ``flydsl_bpreshuffle_8w_...``) or 4-wave INT8 kernel.  Operands follow the
+    ``flydsl_bpreshuffle_8w_...``) or 4-wave INT8 or FP8 kernel.  Operands follow the
     same contract as :func:`gemm_a8w8_bpreshuffle`: ``XQ`` ``[M, K]`` fp8 (E4M3
     on gfx950), ``WQ`` ``[N, K]`` fp8 in ``shuffle_weight(w, layout=(16, 16))``
     layout, per-token fp32 ``x_scale`` ``[M]`` / ``[M, 1]``, per-channel fp32
     ``w_scale`` ``[N]`` / ``[N, 1]``, and ``Out`` ``[M, N]`` bf16/fp16.
-    ``bias`` is INT8 4-wave only.  WQ's K must equal XQ's K (no padded-K
+    ``bias`` is 4-wave only.  WQ's K must equal XQ's K (no padded-K
     handling here).  A preshuffle kernelName whose K does not divide by its
     split_k / tile_k, or whose M / N / split-K capacity exceeds the kernel's
     limits, raises ``ValueError`` instead of falling back to CK.  gfx1250 WMMA
@@ -555,7 +555,7 @@ def gemm_a8w8_bpreshuffle_flydsl_preset(
         )
     if bias is not None and not is_4wave:
         raise ValueError(
-            "gemm_a8w8_bpreshuffle_flydsl_preset fuses a bias only for 4-wave INT8"
+            "gemm_a8w8_bpreshuffle_flydsl_preset fuses a bias only for 4-wave kernels"
         )
     gemm_a8w8_bpreshuffle_flydsl(XQ, WQ, x_scale, w_scale, Out, config, bias)
     return Out
@@ -1472,6 +1472,17 @@ def _gemm_a8w8_bpreshuffle_into(
     # with XQ zero-padded to match.
     if w_k > k:
         XQ = F.pad(XQ.contiguous(), (0, w_k - k), value=0)
+    if get_gfx() == "gfx1250-strict" and not is_int8:
+        from .triton.gemm.basic.gemm_a8w8 import gemm_a8w8_preshuffle
+
+        return gemm_a8w8_preshuffle(
+            XQ,
+            WQ.view(n // 16, w_k * 16),
+            x_scale,
+            w_scale.reshape(-1),
+            dtype=dtype,
+            y=Y,
+        )
     if config is not None:
         libtype = config["libtype"]
         splitK = int(config["splitK"])
@@ -1602,11 +1613,8 @@ def _splitk_deferrable(XQ: Tensor, WQ: Tensor, dtype, max_m: int):
     config = _bpreshuffle_config(XQ, WQ)
     # _gemm_a8w8_bpreshuffle_into hands a flydsl row to gemm_a8w8_bpreshuffle_flydsl,
     # which runs run_gemm_a8w8_bpreshuffle_gfx1250 on gfx1250.
-    if (
-        config is None
-        or config["libtype"] != "flydsl"
-        or not is_gfx1250_family(get_gfx())
-    ):
+    # gfx1250-strict lacks the FlyDSL GEMM's 16x16x128 fp8 WMMA.
+    if config is None or config["libtype"] != "flydsl" or get_gfx() != "gfx1250":
         return None
     from .flydsl.bpreshuffle_gemm_gfx1250 import parse_wmma_kernel_name
 
@@ -2867,6 +2875,9 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
 
         kernelName = str(config.get("kernelName", "")) if config is not None else ""
         backend = kernelName if kernelName in ("triton", "gluon") else None
+        # gfx1250-strict reuses gfx1250 rows; its Gluon preshuffle path is off.
+        if backend == "gluon" and gfx == "gfx1250-strict":
+            backend = None
         xq = XQ if XQ.dtype != torch.uint8 else XQ.view(dtypes.fp8)
         wq = WQ if WQ.dtype != torch.uint8 else WQ.view(dtypes.fp8)
         # The triton impl accepts a pre-allocated output via `y=`; forward `out`

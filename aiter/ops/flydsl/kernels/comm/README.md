@@ -421,7 +421,8 @@ inbox, ladder or super-tile.
 
 The fused path declines a call if:
 
-* a tensor is not bf16, not contiguous, or not 16-byte aligned,
+* a tensor is not bf16 or not contiguous (an unaligned tensor is copied to
+  an aligned one instead, so that every rank takes the same path),
 * the caller asks for gemma norm or a padded output (the quick-reduce
   classes themselves accept `gemma_norm`; the dispatcher routes it only to the pull schedule above),
 * no build exists for the hidden size. One workgroup covers one row, so only
@@ -515,6 +516,9 @@ arch does not tell them apart.
 * If it is not set, the code reads the link types from
   `/sys/class/kfd/kfd/topology/nodes`. One xGMI link anywhere on the host makes
   the host xGMI.
+* The code skips each file it cannot read. In a container given some of a
+  node's GPUs, amdkfd refuses reads of some files tied to the other GPUs. If
+  the code skipped files and found no xGMI link, it needs the variable.
 
 ### Change the payload-size windows
 

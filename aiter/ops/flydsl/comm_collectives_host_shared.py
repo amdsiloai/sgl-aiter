@@ -232,7 +232,8 @@ def check_fused_aliasing(inp, residual_in, out, residual_out, live_bytes: int) -
     """Raise unless the fused call's destinations are safe to write.
 
     ``out`` and ``residual_out`` are written, ``inp`` and ``residual_in`` are
-    only read. Two ways to overlap are allowed:
+    only read; a destination that is None is allocated by the engine and
+    skipped. Two ways to overlap are allowed:
 
     * ``inp`` with ``residual_in``: both are read-only.
     * ``residual_out`` is ``residual_in``: each thread reads
@@ -247,8 +248,12 @@ def check_fused_aliasing(inp, residual_in, out, residual_out, live_bytes: int) -
         (a0, a1), (b0, b1) = span(a), span(b)
         return max(a0, b0) < min(a1, b1)
 
-    in_place = residual_out.data_ptr() == residual_in.data_ptr()
+    in_place = (
+        residual_out is not None and residual_out.data_ptr() == residual_in.data_ptr()
+    )
     for wname, w in (("out", out), ("residual_out", residual_out)):
+        if w is None:
+            continue
         for rname, r in (("inp", inp), ("residual_in", residual_in)):
             if in_place and wname == "residual_out" and rname == "residual_in":
                 continue
@@ -257,7 +262,7 @@ def check_fused_aliasing(inp, residual_in, out, residual_out, live_bytes: int) -
                     f"{wname} overlaps {rname}; only residual_out aliasing "
                     "residual_in exactly is allowed"
                 )
-    if overlap(out, residual_out):
+    if out is not None and residual_out is not None and overlap(out, residual_out):
         raise ValueError("out and residual_out overlap")
 
 
@@ -308,29 +313,68 @@ def check_payload(inp, out, *, device_index: int, owner: str) -> int:
         raise ValueError(f"byte size must be a multiple of {align} ({align // 2} bf16)")
     if int(out.numel()) * int(out.element_size()) != live_bytes:
         raise ValueError("inp/out byte size mismatch")
-    if max(inp_ptr, out_ptr) < min(inp_ptr + live_bytes, out_ptr + live_bytes):
-        raise ValueError(f"{owner} requires non-overlapping input/output")
+    check_disjoint(inp, out, owner=owner)
     return live_bytes
 
 
-def eligible_payload_bytes(inp, *, device: torch.device) -> int | None:
-    """The payload size of *inp* in bytes if ``check_payload`` accepts it as the
-    input of an all-reduce on *device*, otherwise None. Never raises.
+def check_disjoint(inp, out, *, owner: str) -> None:
+    """Raise if the bytes of *out* overlap those of *inp*.
 
-    The dispatchers call this before they pick a FlyDSL engine. The output
-    checks of ``check_payload`` do not apply: the dispatchers allocate ``out``.
+    A dispatcher that copies runs it on the caller's tensors first: a copy
+    never overlaps, so the engine's check would pass on a rank that copied and
+    raise on a rank that did not."""
+    i0, o0 = int(inp.data_ptr()), int(out.data_ptr())
+    i1 = i0 + int(inp.numel()) * int(inp.element_size())
+    o1 = o0 + int(out.numel()) * int(out.element_size())
+    if max(i0, o0) < min(i1, o1):
+        raise ValueError(f"{owner} requires non-overlapping input/output")
+
+
+def eligible_payload_bytes(inp, *, device: torch.device) -> int | None:
+    """The payload size of *inp* in bytes if ``check_payload`` accepts
+    ``aligned_payload(inp)`` as the input of an all-reduce on *device*,
+    otherwise None. Never raises.
+
+    The dispatchers call this before they pick a FlyDSL engine, and every rank
+    must pick the same one. So it reads the dtype, device, layout and size, but
+    not the address. The dispatchers pass ``aligned_payload(inp)`` to the
+    engine. The output checks of ``check_payload`` do not apply: the
+    dispatchers allocate ``out``.
     """
     align = PAYLOAD_ALIGN_BYTES
     if not isinstance(inp, torch.Tensor) or inp.dtype is not torch.bfloat16:
         return None
     if inp.device != device:
         return None
-    if not inp.is_contiguous() or int(inp.data_ptr()) % align:
+    if not inp.is_contiguous():
         return None
     nbytes = int(inp.numel()) * int(inp.element_size())
     if nbytes % align or nbytes > MAX_PAYLOAD_BYTES:
         return None
     return nbytes
+
+
+def is_aligned(t: torch.Tensor | None) -> bool:
+    """Whether *t* starts at a ``PAYLOAD_ALIGN_BYTES``-aligned address. None
+    counts as aligned."""
+    return t is None or int(t.data_ptr()) % PAYLOAD_ALIGN_BYTES == 0
+
+
+def aligned_payload(t: torch.Tensor) -> torch.Tensor:
+    """*t*, or a copy of it at a ``PAYLOAD_ALIGN_BYTES``-aligned address.
+
+    The FlyDSL kernels load whole 16-byte atoms, but the gates that choose
+    them may not test alignment: an unaligned rank would take another path
+    than its peers and hang them. So such a rank passes a copy instead.
+    """
+    return t if is_aligned(t) else t.clone()
+
+
+def aligned_destination(t: torch.Tensor | None) -> torch.Tensor | None:
+    """*t*, or an empty tensor like it at a ``PAYLOAD_ALIGN_BYTES``-aligned
+    address for the kernel to write, which the caller then copies into *t*:
+    ``aligned_payload`` for an output. None stays None."""
+    return t if is_aligned(t) else torch.empty_like(t)
 
 
 def _validate_ipc_process_group(
@@ -375,7 +419,7 @@ _KFD_NODES = Path("/sys/class/kfd/kfd/topology/nodes")
 
 def probe_xgmi_peer_links() -> bool | None:
     """Whether any GPU-to-GPU link on this host is xGMI rather than PCIe, from
-    the KFD topology. None when the topology cannot be read.
+    the KFD topology. None when the topology cannot tell.
 
     Arch is not enough to make this call: an MI350X (xGMI) and an MI350P
     (PCIe-only) both report ``gfx950``, and the right inbox memory type is
@@ -390,23 +434,40 @@ def probe_xgmi_peer_links() -> bool | None:
     ``inbox_memory="auto"`` to the fine-grained heap and silently costs the
     uncached fanout the kernel was designed around.
 
-    The function returns None, not False, when it finds no link ``properties``
-    file at all or cannot read one.
+    A container given some of a host's GPUs cannot read some link files tied
+    to the others: amdkfd checks the reader's device cgroup. The probe skips
+    each file it lists but cannot read or parse.
+
+    It returns None, not False, when it finds no link ``properties`` file, or
+    when it skipped some and none of the others is xGMI: a skipped file may
+    hold the xGMI link.
 
     The answer is per host, not per process group: one xGMI link anywhere
     classifies every group on the node as xGMI. That assumes a node is uniformly
     xGMI or uniformly PCIe, which holds for the single-node systems this targets.
     """
+    skipped: list[Path] = []
+    found = False
     try:
-        found = False
-        for _src, _dst, props in kfd_links():
+        for _src, _dst, props in kfd_links(skipped=skipped):
             found = True
             if props.get("type") == _HSA_IOLINK_TYPE_XGMI:
                 return True
-        return False if found else None
-    except (OSError, ValueError, KeyError):
+    except OSError:
+        # A listing can still raise: glob does on Python 3.10 to 3.12 for a
+        # root whose parent it may not search, and on 3.10 and 3.11 for a
+        # vanished directory.
         logger.debug("FlyDSL all-reduce: cannot read KFD topology", exc_info=True)
         return None
+    if skipped:
+        logger.debug(
+            "FlyDSL all-reduce: no xGMI link in the KFD files read; %d were "
+            "skipped, the first %s",
+            len(skipped),
+            skipped[0],
+        )
+        return None
+    return False if found else None
 
 
 def kfd_props(path: Path) -> dict[str, int]:
@@ -421,20 +482,34 @@ def kfd_props(path: Path) -> dict[str, int]:
     return out
 
 
-def kfd_links(root: Path = _KFD_NODES):
-    """Every KFD link as ``(node_from, node_to, props)``, from both
-    ``io_links`` and ``p2p_links``. Raises OSError or ValueError if
-    the topology cannot be read."""
+def kfd_links(root: Path = _KFD_NODES, skipped: list[Path] | None = None):
+    """Every readable KFD link as ``(node_from, node_to, props)``, from both
+    ``io_links`` and ``p2p_links``.
+
+    A ``properties`` file that cannot be read (OSError) is skipped, and so
+    is one without an integer ``node_from`` or ``node_to``. Each skipped
+    file is appended to *skipped* when that is a list. amdkfd refuses reads
+    of some link files tied to a GPU outside the reader's device cgroup
+    (``kfd_devcgroup_check_permission``)."""
     for subdir in ("io_links", "p2p_links"):
         for props_file in sorted(Path(root).glob(f"*/{subdir}/*/properties")):
-            props = kfd_props(props_file)
-            yield props["node_from"], props["node_to"], props
+            try:
+                props = kfd_props(props_file)
+                src, dst = props["node_from"], props["node_to"]
+            except (OSError, ValueError, KeyError):
+                if skipped is not None:
+                    skipped.append(props_file)
+                continue
+            yield src, dst, props
 
 
 def kfd_node_of_device(device_index: int, root: Path = _KFD_NODES) -> int | None:
     """The KFD topology node of HIP device *device_index*, matched on its PCI
     domain and location (``bus << 8 | device << 3``, function 0). None if no
-    node matches or the topology cannot be read.
+    readable node matches or the nodes cannot be listed.
+
+    A node whose ``properties`` cannot be read is skipped: amdkfd refuses the
+    nodes of GPUs outside the reader's device cgroup.
 
     torch reports the physical PCI address, so this holds whatever
     ``HIP_VISIBLE_DEVICES`` selects.
@@ -447,14 +522,27 @@ def kfd_node_of_device(device_index: int, root: Path = _KFD_NODES) -> int | None
         logger.debug("FlyDSL topology: no PCI address for the device", exc_info=True)
         return None
     try:
-        for node in Path(root).iterdir():
-            if not node.name.isdigit():
-                continue
+        nodes = list(Path(root).iterdir())
+    except OSError:
+        logger.debug("FlyDSL topology: cannot list KFD nodes", exc_info=True)
+        return None
+    skipped = 0
+    for node in nodes:
+        if not node.name.isdigit():
+            continue
+        try:
             props = kfd_props(node / "properties")
-            if props.get("location_id") == location and props.get("domain") == domain:
-                return int(node.name)
-    except (OSError, ValueError):
-        logger.debug("FlyDSL topology: cannot read KFD nodes", exc_info=True)
+        except (OSError, ValueError):
+            skipped += 1
+            continue
+        if props.get("location_id") == location and props.get("domain") == domain:
+            return int(node.name)
+    if skipped:
+        logger.debug(
+            "FlyDSL topology: no readable KFD node matches the device; %d could "
+            "not be read",
+            skipped,
+        )
     return None
 
 
@@ -463,7 +551,8 @@ def kfd_link_weights(
 ) -> list[list[int]] | None:
     """KFD link weights between *nodes*: ``[i][j]`` is the weight of the link
     from ``nodes[i]`` to ``nodes[j]``, 0 on the diagonal. A lower weight is a
-    closer peer. None if a pair has no link or the topology cannot be read."""
+    closer peer. None if a pair has no readable link (``kfd_links`` skips the
+    files it cannot read) or the links cannot be listed."""
     index = {int(n): i for i, n in enumerate(nodes)}
     n = len(nodes)
     weights = [[0 if i == j else None for j in range(n)] for i in range(n)]
@@ -471,7 +560,10 @@ def kfd_link_weights(
         for src, dst, props in kfd_links(root):
             if src in index and dst in index and src != dst:
                 weights[index[src]][index[dst]] = int(props.get("weight", 0))
-    except (OSError, ValueError, KeyError):
+    except OSError:
+        # A listing can still raise: glob does on Python 3.10 to 3.12 for a
+        # root whose parent it may not search, and on 3.10 and 3.11 for a
+        # vanished directory.
         logger.debug("FlyDSL topology: cannot read KFD links", exc_info=True)
         return None
     if any(w is None for row in weights for w in row):

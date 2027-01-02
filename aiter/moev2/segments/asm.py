@@ -38,6 +38,7 @@ from ..problem import ScaleSpec, scale_spec
 from ..shapes import get_inter_dim
 from .base import FIXED_SWIGLU, Cap, Params, Segment
 from .ck import (
+    _silu_and_mul_limit,
     a8w8_blockscale_caps,
     a8w8_per_tensor_caps,
     a8w8_per_token_caps,
@@ -116,14 +117,9 @@ def asm_stage1(
     )
     if ksplit > 0:
         if activation == ActivationType.Silu:
-            # silu_and_mul takes a float32 limit. Keep a positive limit from
-            # narrowing to 0 (no clamp) or inf, like the CK launcher does.
-            limit = (
-                min(max(swiglu_limit, 2.0**-149), torch.finfo(dtypes.fp32).max)
-                if swiglu_limit
-                else 0.0
+            aiter.silu_and_mul(
+                out, tmp_out.view(dtypes.fp32), _silu_and_mul_limit(swiglu_limit)
             )
-            aiter.silu_and_mul(out, tmp_out.view(dtypes.fp32), limit)
         elif activation == ActivationType.Swiglu:
             aiter.swiglu_and_mul(out, tmp_out.view(dtypes.fp32))
         elif activation == ActivationType.Gelu:
@@ -541,21 +537,24 @@ class AsmStage1Blockscale(AsmStage1):
 # The formats a tuned 1-stage row runs beyond the keys of the legacy
 # `fused_moe_1stage_dict` (`ranking.FMOE_1STAGE_KEYS`), which only gate legacy's untuned
 # default: legacy's tuner times these kernel tables and legacy dispatch runs the row
-# without the dict. Same key layout; `_F8` stands for the arch's fp8.
-_S, _G = ActivationType.Silu, ActivationType.Gelu
-_TOK, _1X128 = QuantType.per_Token, QuantType.per_1x128
+# without the dict. Same key layout; `_F8` stands for the arch's fp8. The gfx942 MXFP8
+# x MXFP4 SiTUv2 kernel (`pertokenMXfp4Fp8_g1u1_novs_situv2`) reads w1 relaid for it.
+_S, _G, _SITU = ActivationType.Silu, ActivationType.Gelu, ActivationType.Situv2
+_TOK, _1X128, _1X32 = QuantType.per_Token, QuantType.per_1x128, QuantType.per_1x32
 _F8 = "fp8"
-_BF, _I8 = dtypes.bf16, dtypes.i8
+_BF, _I8, _FP4 = dtypes.bf16, dtypes.i8, dtypes.fp4x2
 FMOE_1STAGE_TUNED_KEYS = {
     "gfx942": frozenset({
         (_G, _1X128, _BF, _F8, _F8, True, False),
         (_S, _TOK,   _BF, _F8, _F8, True, True),
         (_G, _TOK,   _BF, _F8, _F8, True, True),
+        (_SITU, _1X32, _BF, _F8, _FP4, True, False),
     }),
     "gfx950": frozenset({
-        (_G, _TOK,   _BF, _F8, _F8, True, True),
-        (_S, _TOK,   _BF, _I8, _I8, True, False),
-        (_G, _TOK,   _BF, _I8, _I8, True, False),
+        (_G,    _TOK,  _BF, _F8, _F8,  True, True),
+        (_S,    _TOK,  _BF, _I8, _I8,  True, False),
+        (_G,    _TOK,  _BF, _I8, _I8,  True, False),
+        (_SITU, _1X32, _BF, _FP4, _FP4, True, False),
     }),
 }
 # fmt: on
@@ -621,9 +620,14 @@ class AsmFmoe1Stage(Segment):
         return super().owns(kernel) and kernel.stage is None
 
     def reads(self, p):
-        # The plain sort, or the FLAT pass-through for FLAT rows.
+        # The plain sort, the FLAT pass-through for FLAT rows, or the post-reduction
+        # sort for post-reduction rows.
         return (
-            Buf("sorted", None, rows=frozenset({"expert_sorted", "flat"})),
+            Buf(
+                "sorted",
+                None,
+                rows=frozenset({"expert_sorted", "flat", "post_reduce"}),
+            ),
             CALL_INPUT,
         )
 

@@ -3,6 +3,7 @@
 
 import argparse
 import gc
+import inspect
 import itertools
 import logging
 import os
@@ -530,7 +531,14 @@ def test_fmoe(
         and (qType, AQDType, WQDType) == _PER1X32_BF16_FP4
         and GateMode(gateMode) == GateMode.SEPARATED
         and _runtime_swiglu_mxfp4_q_dtype_a(
-            token, actType, gateMode, qType, AQDType, WQDType
+            token,
+            actType,
+            gateMode,
+            qType,
+            AQDType,
+            WQDType,
+            expert=E,
+            inter_dim=inter_dim,
         )
         == dtypes.bf16
     ):
@@ -574,7 +582,14 @@ def test_fmoe(
         and WQDType == dtypes.fp4x2
     ):
         runtime_aq_dtype = _runtime_swiglu_mxfp4_q_dtype_a(
-            token, actType, gateMode, qType, AQDType, WQDType
+            token,
+            actType,
+            gateMode,
+            qType,
+            AQDType,
+            WQDType,
+            expert=E,
+            inter_dim=inter_dim,
         )
         if runtime_aq_dtype == dtypes.fp4x2:
             metadata = get_2stage_cfgs(
@@ -1292,6 +1307,8 @@ def _iter_csv_cases():
                 kwargs["qType"],
                 kwargs["AQDType"],
                 kwargs["WQDType"],
+                expert=kwargs["E"],
+                inter_dim=kwargs["inter_dim"],
             )
             runtime_mode = "Swiglu MXFP4"
         if expected_aq_dtype is not None and kwargs["AQDType"] != expected_aq_dtype:
@@ -1553,7 +1570,7 @@ def _runtime_situv2_mxfp4_q_dtype_a(q_type, wq_dtype):
 
 
 def _runtime_swiglu_mxfp4_q_dtype_a(
-    token, act_type, gate_mode, q_type, aq_dtype, wq_dtype
+    token, act_type, gate_mode, q_type, aq_dtype, wq_dtype, expert=None, inter_dim=None
 ):
     """Return the q_dtype_a that fused_moe will select for Swiglu MXFP4."""
     if act_type != aiter.ActivationType.Swiglu:
@@ -1565,6 +1582,10 @@ def _runtime_swiglu_mxfp4_q_dtype_a(
 
     gate_mode = GateMode(gate_mode)
     if gate_mode == GateMode.SEPARATED:
+        # Shapes kept on bf16 activations at every token count (a workaround,
+        # see moev2.policy._SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES); mirror fused_moe.
+        if (expert, inter_dim) in aiter.fused_moe._SWIGLU_MXFP4_A4W4_UNSAFE_SHAPES:
+            return dtypes.bf16
         bound = int(os.environ.get("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", "256"))
         return dtypes.bf16 if token < bound else dtypes.fp4x2
 
@@ -1603,6 +1624,8 @@ def _moe_2stage_route_workspace_skip_reason(kwargs):
         M=token,
         hidden_dtype=kwargs["dtype"],
         gfx=get_gfx(),
+        expert=kwargs["E"],
+        inter_dim=kwargs["inter_dim"],
     )
     if q_dtype_a is None:
         return None
@@ -1755,6 +1778,21 @@ def _iter_legacy_cases():
             **over,
         )
 
+    def _situv2_mode_mismatch(act_type, quant_type, aq_dtype, wq_dtype):
+        # As in _iter_csv_cases: fused_moe picks SiTUv2's q_dtype_a from the
+        # runtime mode, so a case prepared for another mode would not run as built.
+        if act_type != aiter.ActivationType.Situv2:
+            return False
+        expected = _runtime_situv2_mxfp4_q_dtype_a(quant_type, wq_dtype)
+        if expected is None or expected == aq_dtype:
+            return False
+        aiter.logger.info(
+            "skip SiTUv2 q_dtype_a=%s: current SiTUv2 MXFP4 runtime mode expects %s",
+            aq_dtype,
+            expected,
+        )
+        return True
+
     for (
         dtype,
         (quant_type, aq_dtype, wq_dtype),
@@ -1804,6 +1842,8 @@ def _iter_legacy_cases():
                 (192, 128)
             ]:
                 for act_type in args.act:
+                    if _situv2_mode_mismatch(act_type, *triple):
+                        continue
                     for m in args.tokenNum:
                         yield _kw(
                             dtype,
@@ -1827,6 +1867,8 @@ def _iter_legacy_cases():
             ):
                 for act_type in args.act:
                     if act_type == aiter.ActivationType.Relu2:
+                        continue
+                    if _situv2_mode_mismatch(act_type, *triple):
                         continue
                     for m in args.tokenNum:
                         yield (
@@ -3875,8 +3917,10 @@ def _quant_blockscale_weight(w):
 
 
 @benchmark()
-def test_blockscale_swiglu_limit(token, swiglu_limit):
-    model_dim, inter_dim, experts, topk = 256, 256, 8, 2
+def test_blockscale_swiglu_limit(
+    token, swiglu_limit, model_dim=256, doweight_stage1=False, block_m=None
+):
+    inter_dim, experts, topk = 256, 8, 2
     torch.manual_seed(token)
     x = torch.randn(token, model_dim, dtype=dtypes.bf16)
     w1, s1 = _quant_blockscale_weight(
@@ -3889,21 +3933,26 @@ def test_blockscale_swiglu_limit(token, swiglu_limit):
     weights, ids = fused_topk(x, router, topk, True)
     xq, xs = aiter.pertoken_quant(x.view(token, -1, 128), quant_dtype=dtypes.fp8)
     xq = xq.view_as(x)
-    stage1 = torch_moe_stage1(
-        xq,
-        w1,
-        w2,
-        weights,
-        ids,
-        dtype=dtypes.bf16,
-        activation=aiter.ActivationType.Silu,
-        quant_type=aiter.QuantType.per_1x128,
-        a1_scale=xs.squeeze(-1),
-        w1_scale=s1,
-        swiglu_limit=swiglu_limit,
-    )
 
-    def stage2_reference(y):
+    def stage1_reference(doweight):
+        # doweight scales gate|up by the routed weight before the clamp, as the
+        # CK stage-1 epilogue and its split-K partials do.
+        return torch_moe_stage1(
+            xq,
+            w1,
+            w2,
+            weights,
+            ids,
+            dtype=dtypes.bf16,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_1x128,
+            a1_scale=xs.squeeze(-1),
+            w1_scale=s1,
+            doweight=doweight,
+            swiglu_limit=swiglu_limit,
+        )
+
+    def stage2_reference(y, doweight=not doweight_stage1):
         yq, ys = aiter.pertoken_quant(y.view(token, -1, 128), quant_dtype=dtypes.fp8)
         return torch_moe_stage2(
             yq.view(token, topk, inter_dim),
@@ -3915,14 +3964,21 @@ def test_blockscale_swiglu_limit(token, swiglu_limit):
             quant_type=aiter.QuantType.per_1x128,
             w2_scale=s2,
             a2_scale=ys.view(token, topk, -1),
-            doweight=True,
+            doweight=doweight,
         )
 
     def logits_difference(a, b):
         a, b = a.double(), b.double()
         return float(1 - 2 * (a * b).sum() / (a.square() + b.square()).sum())
 
-    ref = stage2_reference(stage1)
+    ref = stage2_reference(stage1_reference(doweight_stage1))
+    weight_diff = None
+    if doweight_stage1:
+        # The routed weight must reach gate|up before the clamp, not the output.
+        weight_diff = logits_difference(
+            ref, stage2_reference(stage1_reference(False), doweight=True)
+        )
+        assert weight_diff > 0.01, "test inputs must distinguish the weight order"
     swapped_diff = None
     if swiglu_limit == 1.0:
         # Independently pin clamp-before-SiLU, not clamp(SiLU(gate)).
@@ -3930,6 +3986,8 @@ def test_blockscale_swiglu_limit(token, swiglu_limit):
         wd = w1.float() * s1.repeat_interleave(128, 1).repeat_interleave(128, 2)
         gu = torch.einsum("md,end->men", xd, wd)
         gu = gu[torch.arange(token)[:, None], ids.long()]
+        if doweight_stage1:
+            gu = gu * weights.float()[..., None]
         gate, up = gu.chunk(2, dim=-1)
         swapped = torch.nn.functional.silu(gate).clamp(max=1.0) * up.clamp(-1.0, 1.0)
         swapped_ref = stage2_reference(swapped.to(dtypes.bf16))
@@ -3939,20 +3997,54 @@ def test_blockscale_swiglu_limit(token, swiglu_limit):
     w1_sh = shuffle_weight(w1, layout=(16, 16))
     w2_sh = shuffle_weight(w2, layout=(16, 16))
     out = torch.empty(token, model_dim, dtype=dtypes.bf16)
-    actual = fused_moe(
-        x,
-        w1_sh,
-        w2_sh,
-        weights,
-        ids,
-        w1_scale=s1,
-        w2_scale=s2,
-        quant_type=aiter.QuantType.per_128x128,
-        activation=aiter.ActivationType.Silu,
-        swiglu_limit=swiglu_limit,
-        output=out,
-    )
-    msg = f"blockscale limit={swiglu_limit}"
+    stage1_fwd, silu_and_mul = aiter.ck_moe_stage1_fwd, aiter.silu_and_mul
+    stage1_sig = inspect.signature(stage1_fwd)
+    launches, act_limits = [], []
+
+    def spy_stage1_fwd(*args, **kwargs):
+        bound = stage1_sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        arg = bound.arguments
+        launches.append(
+            (arg["splitk"], arg["swiglu_limit"], arg["sorted_weights"] is not None)
+        )
+        return stage1_fwd(*args, **kwargs)
+
+    def spy_silu_and_mul(dst, src, limit=0.0):
+        act_limits.append(limit)
+        return silu_and_mul(dst, src, limit)
+
+    aiter.ck_moe_stage1_fwd, aiter.silu_and_mul = spy_stage1_fwd, spy_silu_and_mul
+    try:
+        actual = fused_moe(
+            x,
+            w1_sh,
+            w2_sh,
+            weights,
+            ids,
+            w1_scale=s1,
+            w2_scale=s2,
+            quant_type=aiter.QuantType.per_128x128,
+            activation=aiter.ActivationType.Silu,
+            doweight_stage1=doweight_stage1,
+            swiglu_limit=swiglu_limit,
+            block_size_M=block_m,
+            output=out,
+        )
+    finally:
+        aiter.ck_moe_stage1_fwd, aiter.silu_and_mul = stage1_fwd, silu_and_mul
+    if block_m == 64:
+        # Split-K at this block writes zeros in CK, so the launch runs unsplit.
+        assert launches == [(0, swiglu_limit, False)] and not act_limits, launches
+    elif swiglu_limit is not None and model_dim == 1024:
+        # The heuristic splits K=1024 at one token: the split-K launch runs
+        # unclamped and silu_and_mul clamps after the reduction.
+        assert len(launches) == 1 and launches[0][0] > 1, launches
+        assert launches[0][1] is None, launches
+        assert act_limits == [swiglu_limit], act_limits
+    if doweight_stage1:
+        assert launches and all(w for _, _, w in launches), launches
+    msg = f"blockscale limit={swiglu_limit} doweight_stage1={doweight_stage1}"
     err = checkAllclose(ref.float(), actual.float(), rtol=0.05, atol=0.05, msg=msg)
     logits_diff = logits_difference(ref, actual)
     assert err < 0.05 and logits_diff < 1e-3, (err, logits_diff)
@@ -3961,6 +4053,7 @@ def test_blockscale_swiglu_limit(token, swiglu_limit):
         "ck logits_diff": logits_diff,
         "ck err": err,
         "swapped logits_diff": swapped_diff,
+        "weight logits_diff": weight_diff,
     }
 
 
@@ -3983,6 +4076,19 @@ def test_swiglu_limit_guards():
     q = aiter.QuantType.No
     raises(NotImplementedError, ck, *([None] * 11), quant_type=q, **kw)
     raises(NotImplementedError, asm, *([None] * 9), ksplit=0, **kw)
+    # Only unnamed launches split under a limit: a named Splitk kernel raises.
+    w1 = torch.empty(1, dtype=dtypes.fp8)
+    raises(
+        ValueError,
+        ck,
+        None,
+        w1,
+        *([None] * 9),
+        kernelName="gemm1_silu_Splitk",
+        splitk=4,
+        quant_type=aiter.QuantType.per_1x128,
+        **kw,
+    )
 
 
 def test_fused_moe_2stages_rejects_run_1stage():
@@ -4107,6 +4213,13 @@ def run_blockscale_limit_cases():
         # Without a limit, token > 32 takes the untuned ASM 1-stage default,
         # which picks a flat kernel for sorted inputs at model_dim 256 on gfx942.
         if limit is not None or token <= 32
+    ] + [
+        test_blockscale_swiglu_limit(1, limit, model_dim=1024, doweight_stage1=dw)
+        for dw, limit in itertools.product((False, True), (1.0, 7.0, None))
+    ]
+    rows += [
+        test_blockscale_swiglu_limit(1, limit, model_dim=1024, block_m=64)
+        for limit in (1.0, None)
     ]
     aiter.logger.info(
         "blockscale SiLU limit summary (markdown):\n%s",
@@ -4270,6 +4383,44 @@ def test_plain_fp8_swiglu_limit(quant_type, token, swiglu_limit):
     return ret
 
 
+def test_static_per_tensor_fp8_num_local_tokens(token=128, valid=77):
+    model_dim, _, experts, topk = _PLAIN_FP8_LIMIT_SHAPE
+    w = _plain_fp8_limit_weights(aiter.QuantType.per_Tensor)
+    hidden = torch.randn(token, model_dim, dtype=dtypes.bf16)
+    routes = torch.randint(experts, (token, 1)) + torch.arange(topk)
+    routes = (routes % experts).to(dtypes.i32)
+    # One weighted route per token: the valid rows can be compared bitwise.
+    weights = torch.eye(1, topk, dtype=dtypes.fp32).repeat(token, 1)
+
+    def valid_rows(padding, **kwargs):
+        hidden[valid:] = padding
+        return fused_moe(
+            hidden,
+            w["w1_sh"],
+            w["w2_sh"],
+            weights,
+            routes,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_Tensor,
+            w1_scale=w["w1_scale"],
+            w2_scale=w["w2_scale"],
+            **kwargs,
+        )[:valid]
+
+    count = torch.tensor([valid], dtype=dtypes.i32)
+    scales = {"a1_scale": torch.tensor([0.02]), "a2_scale": torch.tensor([0.3])}
+    expected = valid_rows(0.0, **scales)
+    actual = valid_rows(float("nan"), num_local_tokens=count, **scales)
+    assert expected.any() and torch.equal(actual, expected)
+    # The stage-1 output is quantized too, so both scales have to be static.
+    for partial in ({}, {"a1_scale": scales["a1_scale"]}):
+        try:
+            valid_rows(float("nan"), num_local_tokens=count, **partial)
+        except NotImplementedError:
+            continue
+        raise AssertionError("a dynamic scale must not accept num_local_tokens")
+
+
 def test_plain_fp8_swiglu_limit_dispatch():
     model_dim, inter_dim, experts, topk = _PLAIN_FP8_LIMIT_SHAPE
     fused_moe_mod = sys.modules["aiter.fused_moe"]
@@ -4402,6 +4553,7 @@ def run_plain_fp8_limit_cases():
         )
         return
     test_plain_fp8_swiglu_limit_dispatch()
+    test_static_per_tensor_fp8_num_local_tokens()
     # 64+ tokens select ASM 1-stage for per_Token without a limit.
     rows = [
         test_plain_fp8_swiglu_limit(q, token, limit)

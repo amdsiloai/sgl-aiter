@@ -53,6 +53,7 @@ class RequestAPI:
         return response
 
     def pages(self, path: str) -> list[Any]:
+        self.requests.append((path, "GET", None))
         return self.responses.get(path, [])
 
     def graphql(self, query: str, variables: dict[str, Any]) -> Any:
@@ -367,20 +368,31 @@ class PRSelfReviewSelftest(unittest.TestCase):
                 )
                 self.assertEqual("`run-ci`" in body, row == "awaiting run-ci")
 
-    def test_heavy_ci_of_a_newer_head_concludes_nothing(self) -> None:
-        # The evaluator reads the pull request again; here a push landed in
-        # between, and the new head waits for run-ci.
-        newer = heavy_ci_pr(1, ["aiter/ops/matmul.py"])
-        newer.responses["pulls/1"] = {
-            **newer.responses["pulls/1"],
-            "head": {"sha": "newhead0000", "ref": "feature"},
-        }
-        result = gate.evaluate(
-            heavy_ci_pr(1, ["aiter/ops/matmul.py"]), 1, "enforce", newer
+    def test_heavy_ci_uses_the_pull_request_already_read(self) -> None:
+        api = heavy_ci_pr(
+            1,
+            ["aiter/ops/matmul.py"],
+            **run_ci_approved(1),
+            **aiter_test_runs(
+                (
+                    701,
+                    "completed",
+                    [completed("Aiter Test Gate"), completed("Standard Test Results")],
+                )
+            ),
         )
-        self.assertEqual(result.ci[HEAVY_CI], "pending")
-        self.assertTrue(gate.render(result).startswith("# CI IN PROGRESS"))
-        self.assertEqual(result.state(), "pending")
+        result = gate.evaluate(api, 1, "enforce")
+        self.assertEqual(result.ci[HEAVY_CI], "passed")
+        paths = [path for path, _, _ in api.requests]
+        self.assertEqual(paths.count("pulls/1"), 1)
+        self.assertEqual(paths.count("pulls/1/files"), 1)
+
+    def test_a_missing_head_sha_reads_as_unavailable(self) -> None:
+        api = heavy_ci_pr(1, ["aiter/ops/matmul.py"])
+        api.responses["pulls/1"] = {**api.responses["pulls/1"], "head": None}
+        result = gate.evaluate(api, 1, "enforce")
+        self.assertEqual(result.ci[HEAVY_CI], "unavailable")
+        self.assertTrue(result.ci_unavailable)
 
     def test_status_description_names_the_run_ci_wait(self) -> None:
         result = gate.Result(
@@ -406,7 +418,9 @@ class PRSelfReviewSelftest(unittest.TestCase):
                 self.assertEqual(body["state"], "success")
                 self.assertIn("maintainer's run-ci", body["description"])
 
-    def test_heavy_ci_is_read_with_the_workflow_token(self) -> None:
+    def test_every_read_uses_the_bot_token(self) -> None:
+        # The required Aiter Heavy CI Status shares the workflow token's hourly
+        # request limit, so the review must not spend it.
         clients: dict[str, RequestAPI] = {}
 
         def client(repo: str, token: str) -> RequestAPI:
@@ -415,7 +429,7 @@ class PRSelfReviewSelftest(unittest.TestCase):
 
         readers: list[Any] = []
 
-        def evaluate_status(api: Any, number: int) -> tuple[str, str, str, str]:
+        def evaluate_pull(api: Any, *_: Any) -> tuple[str, str, str, str]:
             readers.append(api)
             return "success", "Aiter heavy CI passed", "", HEAD
 
@@ -429,11 +443,12 @@ class PRSelfReviewSelftest(unittest.TestCase):
         with (
             patch.dict(gate.os.environ, env),
             patch.object(gate, "GitHub", side_effect=client),
-            patch.object(gate.heavy_ci, "evaluate_status", side_effect=evaluate_status),
+            patch.object(gate.heavy_ci, "evaluate_pull", side_effect=evaluate_pull),
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(gate.main([]), 0)
-        self.assertEqual(readers, [clients["workflow"]])
+        self.assertEqual(list(clients), ["pat"])
+        self.assertEqual(readers, [clients["pat"]])
 
     def test_workflows_follow_the_heavy_ci_evaluator(self) -> None:
         # The verdict changes when Aiter Test or Triton Test completes, so the
@@ -446,7 +461,6 @@ class PRSelfReviewSelftest(unittest.TestCase):
             gate.heavy_ci.TRITON_TEST_WORKFLOW,
         ):
             self.assertIn(workflow, triggers.group(1).split(", "))
-        self.assertRegex(privileged, r"(?m)^  actions: read$")
 
         # The selftest must run when a script the gate imports changes.
         selftest = (WORKFLOWS / "pr-self-review-selftest.yml").read_text()
@@ -845,7 +859,8 @@ class PRSelfReviewSelftest(unittest.TestCase):
             gate.upsert_comment(existing, 1, body, "github-actions[bot]"),
             "https://example/existing",
         )
-        self.assertEqual(existing.requests, [])
+        writes = [request for request in existing.requests if request[1] != "GET"]
+        self.assertEqual(writes, [])
 
     def test_pat_owned_comment_is_updated_not_reposted(self) -> None:
         body = "report v2 " + gate.MARKER

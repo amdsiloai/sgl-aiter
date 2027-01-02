@@ -12,6 +12,7 @@ compiles them up front so the runtime JIT path hits the cache.
 | `conv.py` | conv3d implicit-GEMM kernels and the NCDHW->NDHWC pre-transpose, by replaying `flydsl_conv_implicit` |
 | `chunk_gdn_h.py` | chunk-gdn-h opt (K5) kernels, by replaying `chunk_gated_delta_rule_fwd_h_flydsl_opt` |
 | `gdn_fused_prefill.py` | gfx950 single-kernel GDN prefill, by replaying `gdn_fused_prefill_fwd` per head shape in `DEFAULT_SHAPES` |
+| `gdn_two_pass_prefill.py` | gfx950 two-launch GDN prefill, by replaying `gdn_two_pass_prefill_fwd` per head shape in `DEFAULT_SHAPES`, with an fp32 and a bf16 state pool |
 | `mega_moe.py` | MegaMoE A8W4 and A4W4 bundles of every deployment profile, by preloading `MegaMoEV2` itself (see below). Built only with `AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1` |
 | `fmha.py` | gfx942 and gfx950 dense, packed varlen and paged batch prefill forward, with per-worker preload |
 | `fmha_fp8.py` | gfx950 FP8 flash-attention forward, by replaying `flydsl_flash_attn_fp8_func` per head shape in `DEFAULT_SHAPES` |
@@ -128,11 +129,11 @@ the method serving uses to load every kernel of the profile's fused routes.
   `AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE=1`) start it that way. It
   is skipped when `GPU_ARCHS` names targets without gfx950.
 
-### How `gemm.py`, `conv.py`, `chunk_gdn_h.py`, `gdn_fused_prefill.py` and `fmha_fp8.py` work
+### How `gemm.py`, `conv.py`, `chunk_gdn_h.py`, `gdn_fused_prefill.py`, `gdn_two_pass_prefill.py` and `fmha_fp8.py` work
 
 They follow `moe.py`: none restates launch logic. Each turns a tuned row (or,
-for `gdn_fused_prefill.py` and `fmha_fp8.py`, a configured head shape) into
-what a caller passes the op's
+for `gdn_fused_prefill.py`, `gdn_two_pass_prefill.py` and `fmha_fp8.py`, a
+configured head shape) into what a caller passes the op's
 public entry, as FakeTensors, and `replay.py` calls that entry inside
 `dry_run`. The runtime looks the row up, picks and parameterizes its kernels
 and launches them; every FlyDSL launch is compiled into the cache instead.
@@ -180,6 +181,9 @@ and launches them; every FlyDSL launch is compiled into the cache instead.
 - `gdn_fused_prefill.py` replays each head shape with and without
   `track_state` and `has_initial_state` (compile-time flags), over batch
   sizes from 1 sequence up, bisected where the wrapper's BV rule switches.
+- `gdn_two_pass_prefill.py` does the same up to 256 sequences, with an fp32
+  and a bf16 state pool, and replays each batch also with one long sequence
+  among short ones, which the wrapper walks at another width.
 - `fmha_fp8.py` replays a grid of batch sizes and sequence lengths per head
   shape, bisecting between grid points where the wrapper switches kernels.
   Between grid points of the batch and query length the wrapper can still
@@ -254,6 +258,9 @@ python -m aiter.aot.flydsl.chunk_gdn_h
 python -m aiter.aot.flydsl.gdn_fused_prefill
 python -m aiter.aot.flydsl.gdn_fused_prefill --shape 48:16
 
+# gfx950 two-launch GDN prefill, fp32 and bf16 state pools
+python -m aiter.aot.flydsl.gdn_two_pass_prefill
+
 # MegaMoE profile bundles (all token buckets and all eight ranks)
 python -m aiter.aot.flydsl.mega_moe
 
@@ -277,12 +284,21 @@ python -m aiter.aot.flydsl.fmha --cu-num 80 --entries-only --suite models
   in `fmha_models.py`. This includes packed ViT QKV, mixed lengths, FP8
   prefill with per-tensor descales and KV pools larger than 4 GiB. The jobs
   preserve the benchmark flags and include KV lengths up to 1M. The CLI
-  groups jobs by the objects the runtime selectors request.
+  groups jobs by the objects the runtime selectors request. On gfx942 this
+  suite also includes the two deterministic entries described below.
+- `--suite deterministic` builds only the gfx942 BF16 D128 sliding-window
+  varlen kernels for North Mini Code TP1 (32 Q heads, 4 KV heads, default
+  scale, with and without LSE). Both use the cached-prefix example from
+  [#10060](https://github.com/ROCm/aiter/pull/10060) (B=9, Q=64, KV=16384,
+  window `(4095, 0)`). The fixed kernel takes lengths and window bounds at
+  launch, so `--expand` adds no length variants. Changing the head count,
+  scale or KV addressing mode requires a separate entry.
 - `--suite examples` selects the small GQA examples, including dense forward,
   single-token queries and split-KV. Plain `--suite all` or a command without
-  any shape or precision options uses both suites. The example defaults
-  are causal BF16 without LSE. `--dtype fp16`, `--dtype fp8` (prefill only),
-  `--non-causal` and `--return-lse` apply to examples or explicit shapes.
+  any shape or precision options uses the model and example suites. The
+  example defaults are causal BF16 without LSE. `--dtype fp16`, `--dtype fp8`
+  (prefill only), `--non-causal` and `--return-lse` apply to examples or
+  explicit shapes.
 - Use repeated `--shape` options or a space-separated
   `AITER_FLYDSL_AOT_FMHA_SHAPES` to select per-rank model shapes. Explicit
   CLI shapes or a suite override the environment. Use
@@ -311,6 +327,7 @@ from aiter.aot.flydsl.fmha import warmup
 
 warmup(expand=True)  # Reads AITER_FLYDSL_AOT_FMHA_SHAPES above.
 # For the fixed benchmark suite use warmup(suite="models").
+# For only the two gfx942 deterministic entries use warmup(suite="deterministic").
 ```
 
 **On a disk miss**, a configured shape list is replayed first using causal
